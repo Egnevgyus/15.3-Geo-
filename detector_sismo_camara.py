@@ -1,8 +1,11 @@
 import csv
 import math
 import os
+import platform
+import subprocess
 import sys
 import time
+import unicodedata
 from collections import deque
 from functools import lru_cache
 
@@ -22,21 +25,33 @@ FUENTE = cv2.FONT_HERSHEY_DUPLEX
 AA = cv2.LINE_AA
 COLORES_SEGMENTOS = (VERDE, AMARILLO, NARANJA, ROJO)
 
-INDICE_CAMARA = 0
-ANCHO_CAPTURA, ALTO_CAPTURA = 640, 480
+# Camara FIJA: sensibilidad calibrada para movimiento de objetos (px por cuadro).
+UMBRAL_MOVIMIENTO_EJE = 0.12
+UMBRAL_FUERTE_PX = 4.5
+UMBRAL_TERREMOTO_PX = 12.0
 
-UMBRAL_MOVIMIENTO_EJE = 0.25
-UMBRAL_VIENTO = 2.80
-UMBRAL_FUERTE = 8.0
-UMBRAL_TERREMOTO = 25.0
-TIEMPO_AUTO_RESET = 2.0
+# Parametros anti-falsos positivos (personas caminando u objetos pasando por encima)
+PORCENTAJE_CONSENSO = 0.55      # Al menos 55% de los puntos visibles deben moverse juntos
+MAX_DISPERSION_VECTOR = 3.0     # Tolerancia (px) de diferencia entre puntos para movimiento rigido
+MIN_INVERSIONES_SISMO = 2       # Cambios de sentido (vaiven) requeridos para confirmar sismo
+MIN_PUNTOS_COLECTIVOS = 1       # Puntos minimos que deben moverse juntos
+MIN_FRACCION_VISIBLE = 0.5      # Fraccion minima de puntos NO tapados para poder evaluar un sismo
 
-CARPETA_BASE = os.path.dirname(os.path.abspath(__file__))
-CARPETA_GRABACIONES = os.path.join(CARPETA_BASE, "grabaciones_sismos")
+# Parametros de oclusion (persona / mano / objeto que tapa un punto)
+ERROR_FB_MAX = 2.0              # Error (px) maximo de flujo ida-y-vuelta; si es mayor el punto esta tapado
+UMBRAL_RECUPERACION = 0.60      # Parecido minimo con el patron ORIGINAL para reenganchar un punto tapado
+CUADROS_RECUPERACION = 4        # Cuadros seguidos viendo el patron original antes de reenganchar
+UMBRAL_ACTUALIZAR_PATRON = 0.75 # Solo se aprende el patron nuevo si aun se parece mucho al original
+
+CARPETA_GRABACIONES = "grabaciones_sismos"
 ARCHIVO_REGISTRO_CSV = os.path.join(CARPETA_GRABACIONES, "registro_sismos.csv")
 
 pos_total_x = 0.0
 pos_total_y = 0.0
+
+# Detector HOG para identificar personas y no tratarlas como objetos ni sismo
+hog_persona = cv2.HOGDescriptor()
+hog_persona.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
 
 def mezclar(a, b, k):
@@ -47,7 +62,7 @@ def oscurecer(c, k):
     return tuple(int(v * k) for v in c)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=128)
 def _mascara(h, w, r):
     r = max(1, min(r, h // 2, w // 2))
     m = np.zeros((h, w), np.uint8)
@@ -58,29 +73,13 @@ def _mascara(h, w, r):
     return (m.astype(np.float32) / 255.0)[:, :, None]
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=128)
 def _borde(h, w, r):
     externo = _mascara(h, w, r)
     interno = np.zeros_like(externo)
     if h > 4 and w > 4:
         interno[1:-1, 1:-1] = _mascara(h - 2, w - 2, max(1, r - 1))
     return np.clip(externo - interno, 0, 1)
-
-
-def panel_vidrio(img, x, y, w, h, r, tinte=PANEL, alpha=0.60, borde=0.16):
-    H, W = img.shape[:2]
-    x, y = max(0, x), max(0, y)
-    w, h = min(w, W - x), min(h, H - y)
-    if w < 8 or h < 8:
-        return
-    roi = img[y:y + h, x:x + w]
-    base = cv2.GaussianBlur(roi, (0, 0), 9).astype(np.float32)
-    base = base * (1 - alpha) + np.array(tinte, np.float32) * alpha
-    m = _mascara(h, w, r)
-    out = roi.astype(np.float32) * (1 - m) + base * m
-    if borde:
-        out += _borde(h, w, r) * 255.0 * borde
-    roi[:] = np.clip(out, 0, 255).astype(np.uint8)
 
 
 def ancho_texto(s, escala, grosor=1, espaciado=0):
@@ -123,15 +122,17 @@ def barra(img, x, y, w, h, color):
 
 
 def pos_gauge(v):
+    """0-1: sin movimiento | 1-2: leve | 2-3: fuerte | 3-4: terremoto."""
+    u = UMBRAL_MOVIMIENTO_EJE
     if v <= 0.0:
         return 0.0
-    if v < UMBRAL_VIENTO:
-        return v / UMBRAL_VIENTO
-    if v < UMBRAL_FUERTE:
-        return 1.0 + (v - UMBRAL_VIENTO) / (UMBRAL_FUERTE - UMBRAL_VIENTO)
-    if v < UMBRAL_TERREMOTO:
-        return 2.0 + (v - UMBRAL_FUERTE) / (UMBRAL_TERREMOTO - UMBRAL_FUERTE)
-    return min(4.0, 3.0 + (v - UMBRAL_TERREMOTO) / 15.0)
+    if v < u:
+        return v / u
+    if v < UMBRAL_FUERTE_PX:
+        return 1.0 + math.sqrt((v - u) / max(0.01, UMBRAL_FUERTE_PX - u))
+    if v < UMBRAL_TERREMOTO_PX:
+        return 2.0 + (v - UMBRAL_FUERTE_PX) / max(0.01, UMBRAL_TERREMOTO_PX - UMBRAL_FUERTE_PX)
+    return min(4.0, 3.0 + (v - UMBRAL_TERREMOTO_PX) / 9.0)
 
 
 @lru_cache(maxsize=4)
@@ -151,128 +152,534 @@ def vineta_alerta(frame, color, fuerza):
     frame[:] = cv2.add(base, tinte)
 
 
-def dibujar_hud(
-    frame, pos_x, pos_y, estado, nivel, color, gauge_t, t,
-    modo_manual=False, cant_puntos=0, grabando=False, pico_evento=0.0, mostrar_ayuda=True
+# =============================================================================
+#  DETECCION DE LA CAMARA EN USO
+# =============================================================================
+def _ascii(s):
+    """El texto de OpenCV (Hershey) no soporta tildes ni enie: se normaliza a ASCII."""
+    return unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode("ascii").strip()
+
+
+def _ejecutar(cmd, timeout=8):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="ignore")
+        return r.stdout
+    except Exception:
+        return ""
+
+
+def detectar_nombre_camara(indice):
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        nombres = FilterGraph().get_input_devices()
+        if 0 <= indice < len(nombres):
+            return _ascii(nombres[indice]), True
+    except Exception:
+        pass
+
+    try:
+        from cv2_enumerate_cameras import enumerate_cameras
+        for c in enumerate_cameras():
+            if c.index % 100 == indice:
+                return _ascii(c.name), True
+    except Exception:
+        pass
+
+    sistema = platform.system()
+    if sistema == "Linux":
+        try:
+            with open(f"/sys/class/video4linux/video{indice}/name", encoding="utf-8", errors="ignore") as f:
+                nombre = _ascii(f.read())
+                if nombre:
+                    return nombre, True
+        except Exception:
+            pass
+    elif sistema == "Windows":
+        salida = _ejecutar([
+            "powershell", "-NoProfile", "-Command",
+            "Get-PnpDevice -Class Camera,Image -Status OK | Select-Object -ExpandProperty FriendlyName",
+        ])
+        nombres = [_ascii(l) for l in salida.splitlines() if l.strip()]
+        if nombres:
+            return nombres[min(indice, len(nombres) - 1)], len(nombres) == 1
+    elif sistema == "Darwin":
+        salida = _ejecutar(["system_profiler", "SPCameraDataType"])
+        nombres = [_ascii(l.strip().rstrip(":")) for l in salida.splitlines()
+                   if l.startswith("    ") and not l.startswith("     ") and l.strip().endswith(":")]
+        if nombres:
+            return nombres[min(indice, len(nombres) - 1)], len(nombres) == 1
+
+    return None, False
+
+
+def leer_prop(cap, prop):
+    try:
+        v = cap.get(prop)
+    except Exception:
+        return None
+    if v is None or math.isnan(v) or v == -1.0:
+        return None
+    return float(v)
+
+
+def decodificar_fourcc(valor):
+    if valor is None or int(valor) <= 0:
+        return "N/D"
+    n = int(valor)
+    s = "".join(chr((n >> (8 * i)) & 0xFF) for i in range(4))
+    return s.strip().upper() if s.isprintable() and s.strip() else "N/D"
+
+
+def relacion_aspecto(w, h):
+    conocidas = ((16, 9, "16:9"), (4, 3, "4:3"), (16, 10, "16:10"), (3, 2, "3:2"),
+                 (5, 4, "5:4"), (21, 9, "21:9"), (1, 1, "1:1"))
+    r = w / float(h)
+    for a, b, nombre in conocidas:
+        if abs(r - a / b) < 0.02:
+            return nombre
+    return f"{r:.2f}:1"
+
+
+def _fmt(v):
+    if v is None:
+        return "N/D"
+    return f"{v:.2f}".rstrip("0").rstrip(".") or "0"
+
+
+def obtener_info_camara(cap, indice, backend, w, h, fps_rep):
+    nombre, exacto = detectar_nombre_camara(indice)
+
+    fourcc = decodificar_fourcc(leer_prop(cap, cv2.CAP_PROP_FOURCC))
+
+    af = leer_prop(cap, cv2.CAP_PROP_AUTOFOCUS)
+    enfoque = "N/D" if af is None else ("AUTO" if af >= 1 else "MANUAL")
+
+    wb_k = leer_prop(cap, cv2.CAP_PROP_WB_TEMPERATURE)
+    wb_auto = leer_prop(cap, cv2.CAP_PROP_AUTO_WB)
+    if wb_k and wb_k > 0:
+        balance = f"{wb_k:.0f} K"
+    elif wb_auto and wb_auto >= 1:
+        balance = "AUTO"
+    else:
+        balance = "N/D"
+
+    props = [
+        ("RESOLUCION", f"{w} x {h}"),
+        ("RELACION", relacion_aspecto(w, h)),
+        ("MEGAPIXELES", f"{w * h / 1e6:.2f} MP"),
+        ("FORMATO (FOURCC)", fourcc),
+        ("BRILLO", _fmt(leer_prop(cap, cv2.CAP_PROP_BRIGHTNESS))),
+        ("CONTRASTE", _fmt(leer_prop(cap, cv2.CAP_PROP_CONTRAST))),
+        ("SATURACION", _fmt(leer_prop(cap, cv2.CAP_PROP_SATURATION))),
+        ("EXPOSICION", _fmt(leer_prop(cap, cv2.CAP_PROP_EXPOSURE))),
+        ("ENFOQUE", enfoque),
+        ("BALANCE BLANCOS", balance),
+    ]
+    return {
+        "nombre": nombre or "CAMARA GENERICA",
+        "nombre_detectado": nombre is not None,
+        "nombre_exacto": exacto,
+        "indice": indice,
+        "backend": _ascii(backend) or "?",
+        "ancho": w,
+        "alto": h,
+        "fps_nominal": fps_rep,
+        "props": props,
+    }
+
+
+def imprimir_info_camara(info):
+    print("=" * 52)
+    print(f" CAMARA EN USO: {info['nombre']}  (indice {info['indice']}, backend {info['backend']})")
+    if not info["nombre_detectado"]:
+        print(" (No se pudo leer el nombre. Instala: pip install pygrabber  o  pip install cv2-enumerate-cameras)")
+    elif not info["nombre_exacto"]:
+        print(" (Nombre estimado: hay varias camaras y el sistema no confirma cual es el indice)")
+    nominal = f"{info['fps_nominal']:.0f} Hz" if info["fps_nominal"] > 0 else "N/D"
+    print(f" FPS nominal: {nominal}")
+    for etiqueta, valor in info["props"]:
+        print(f"   {etiqueta:<18} {valor}")
+    print("=" * 52)
+
+
+# =============================================================================
+#  INTERFAZ  (ventana "Monitor Sismico")
+# =============================================================================
+W_UI, H_UI = 1200, 700
+M, G = 24, 16
+
+R_ESTADO = (M, 96, 640, 176)
+R_EJE_X = (M, 288, 312, 100)
+R_EJE_Y = (M + 328, 288, 312, 100)
+R_TRAY = (M, 404, 312, 256)
+R_EVENTO = (M + 328, 404, 312, 256)
+R_CAM = (680, 96, 496, 340)
+R_INT = (680, 452, 496, 208)
+R_RELOJ = (W_UI - M - 170, M, 170, 56)
+
+FONDO_ARRIBA = (46, 31, 21)
+FONDO_ABAJO = (15, 10, 7)
+CARD = (44, 31, 23)
+CARD_OSCURA = (31, 21, 15)
+CARD_BORDE = (88, 70, 55)
+GRIS_TENUE = (122, 110, 102)
+
+GAUGE_X, GAUGE_Y, GAUGE_H, HUECO = R_ESTADO[0] + 28, R_ESTADO[1] + R_ESTADO[3] - 58, 12, 6
+GAUGE_W = R_ESTADO[2] - 56
+SEG_W = (GAUGE_W - 3 * HUECO) // 4
+PLOT_TRAY = (R_TRAY[0] + 20, R_TRAY[1] + 48, R_TRAY[2] - 40, R_TRAY[3] - 48 - 20)
+PLOT_INT = (R_INT[0] + 24, R_INT[1] + 46, R_INT[2] - 48, R_INT[3] - 46 - 22)
+
+
+def fondo_interfaz(h, w):
+    yy = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+    xx = np.linspace(0, 1, w, dtype=np.float32)[None, :, None]
+    base = np.array(FONDO_ARRIBA, np.float32) * (1 - yy) + np.array(FONDO_ABAJO, np.float32) * yy
+    base = base * (1 - 0.30 * np.abs(xx - 0.5) * 2)
+    base = np.clip(base, 0, 255).astype(np.uint8)
+    sub = base[14::28, 14::28].astype(np.int16) + 9
+    base[14::28, 14::28] = np.clip(sub, 0, 255).astype(np.uint8)
+    return base
+
+
+def tarjeta(img, x, y, w, h, r=16, relleno=CARD, borde=CARD_BORDE, alpha=0.93, brillo=0.07):
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + w), min(H, y + h)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return
+    w, h = x1 - x0, y1 - y0
+    roi = img[y0:y1, x0:x1]
+    m = _mascara(h, w, r) * alpha
+    grad = np.linspace(1.0 + brillo, 1.0 - brillo, h, dtype=np.float32)[:, None, None]
+    fill = np.array(relleno, np.float32)[None, None, :] * grad
+    out = roi.astype(np.float32) * (1 - m) + fill * m
+    b = _borde(h, w, r)
+    out = out * (1 - b) + np.array(borde, np.float32) * b
+    roi[:] = np.clip(out, 0, 255).astype(np.uint8)
+
+
+def titulo_tarjeta(img, x, y, s, acento=CIAN):
+    cv2.rectangle(img, (x + 20, y + 17), (x + 23, y + 30), acento, -1)
+    texto(img, s, (x + 33, y + 29), 0.40, GRIS, 1, espaciado=2)
+
+
+def recortar(s, escala, max_w, grosor=1):
+    if ancho_texto(s, escala, grosor) <= max_w:
+        return s
+    while len(s) > 1 and ancho_texto(s + "...", escala, grosor) > max_w:
+        s = s[:-1]
+    return s.rstrip() + "..."
+
+
+def chip(img, x, y, s, color, h=26, ancla="izq", punto=True, pulso=1.0, esc=0.36):
+    tw = ancho_texto(s, esc, 1, 1)
+    w = tw + 28 + (16 if punto else 0)
+    w = ((w + 7) // 8) * 8
+    if ancla == "der":
+        x -= w
+    tarjeta(img, x, y, w, h, h // 2, relleno=mezclar(CARD_OSCURA, color, 0.24),
+            borde=mezclar(CARD_OSCURA, color, 0.70), alpha=0.97, brillo=0.0)
+    tx = x + 14
+    if punto:
+        cv2.circle(img, (tx + 4, y + h // 2), 4, mezclar(oscurecer(color, 0.45), color, pulso), -1, AA)
+        tx += 16
+    texto(img, s, (tx, y + h // 2 + 4), esc, BLANCO, 1, espaciado=1)
+    return w
+
+
+def logo(img, cx, cy, r, color):
+    cv2.circle(img, (cx, cy), r, mezclar(FONDO_ABAJO, color, 0.14), -1, AA)
+    cv2.circle(img, (cx, cy), r, mezclar(FONDO_ABAJO, color, 0.75), 2, AA)
+    pts = ((-0.68, 0.0), (-0.38, 0.0), (-0.22, -0.55), (0.0, 0.62), (0.20, -0.38), (0.36, 0.0), (0.68, 0.0))
+    poly = np.array([(int(cx + px * r), int(cy + py * r * 0.9)) for px, py in pts], np.int32)
+    cv2.polylines(img, [poly], False, color, 2, AA)
+
+
+def icono_camara(img, x, y, w, h, color):
+    col_fondo = mezclar(CARD, color, 0.14)
+    cv2.rectangle(img, (x + 2, y + 6), (x + w, y + h), col_fondo, -1, AA)
+    cv2.rectangle(img, (x + 2, y + 6), (x + w, y + h), mezclar(CARD, color, 0.85), 2, AA)
+    cv2.rectangle(img, (x + w // 2 - 7, y + 1), (x + w // 2 + 7, y + 6), mezclar(CARD, color, 0.85), -1, AA)
+    cv2.circle(img, (x + w // 2 + 1, y + 6 + (h - 6) // 2), (h - 6) // 3 + 2, mezclar(CARD, color, 0.85), 2, AA)
+    cv2.circle(img, (x + w // 2 + 1, y + 6 + (h - 6) // 2), 3, color, -1, AA)
+
+
+def flecha_dir(img, cx, cy, r, d, color):
+    cv2.circle(img, (cx, cy), r, mezclar(CARD, color, 0.16), -1, AA)
+    cv2.circle(img, (cx, cy), r, mezclar(CARD, color, 0.75), 1, AA)
+    if d == "cero":
+        cv2.circle(img, (cx, cy), 3, color, -1, AA)
+        return
+    v = {"der": (1, 0), "izq": (-1, 0), "arr": (0, -1), "abj": (0, 1)}[d]
+    a = int(r * 0.55)
+    cv2.arrowedLine(img, (cx - v[0] * a, cy - v[1] * a), (cx + v[0] * a, cy + v[1] * a),
+                    color, 2, AA, tipLength=0.55)
+
+
+def construir_base(info):
+    img = fondo_interfaz(H_UI, W_UI).copy()
+
+    logo(img, M + 28, M + 28, 25, CIAN)
+    texto(img, "MONITOR SISMICO", (M + 70, M + 27), 0.92, BLANCO, 1, espaciado=3, sombra=True)
+    texto(img, "CAMARA FIJA  |  SOLO OBJETOS (SIN PERSONAS)", (M + 71, M + 48), 0.36, GRIS, 1, espaciado=2)
+
+    for rect in (R_RELOJ, R_ESTADO, R_EJE_X, R_EJE_Y, R_TRAY, R_EVENTO, R_CAM, R_INT):
+        tarjeta(img, *rect, r=14 if rect is R_RELOJ else 18)
+
+    x, y, w, h = R_ESTADO
+    titulo_tarjeta(img, x, y, "NIVEL DE ACTIVIDAD")
+    for i, col in enumerate(COLORES_SEGMENTOS):
+        sx = GAUGE_X + i * (SEG_W + HUECO)
+        barra(img, sx, GAUGE_Y, SEG_W, GAUGE_H, mezclar(CARD, col, 0.26))
+        texto(img, ("ESTABLE", "LEVE", "FUERTE", "TERREMOTO")[i], (sx + SEG_W // 2, GAUGE_Y + GAUGE_H + 19),
+              0.33, mezclar(GRIS_TENUE, col, 0.45), 1, espaciado=1, ancla="centro")
+    texto(img, "0", (GAUGE_X, GAUGE_Y - 8), 0.34, GRIS_TENUE, 1)
+    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{UMBRAL_FUERTE_PX:g}", f"{UMBRAL_TERREMOTO_PX:g}"), start=1):
+        texto(img, etiqueta, (GAUGE_X + i * (SEG_W + HUECO) - HUECO // 2, GAUGE_Y - 8), 0.34, GRIS_TENUE, 1,
+              ancla="centro")
+
+    titulo_tarjeta(img, R_EJE_X[0], R_EJE_X[1], "EJE X   IZQUIERDA / DERECHA")
+    titulo_tarjeta(img, R_EJE_Y[0], R_EJE_Y[1], "EJE Y   ABAJO / ARRIBA")
+
+    titulo_tarjeta(img, R_TRAY[0], R_TRAY[1], "TRAYECTORIA (X, Y)")
+    ax0, ay0, aw, ah = PLOT_TRAY
+    cx, cy = ax0 + aw // 2, ay0 + ah // 2
+    cv2.rectangle(img, (ax0, ay0), (ax0 + aw, ay0 + ah), mezclar(CARD, GRIS, 0.22), 1, AA)
+    cv2.line(img, (ax0, cy), (ax0 + aw, cy), mezclar(CARD, GRIS, 0.32), 1, AA)
+    cv2.line(img, (cx, ay0), (cx, ay0 + ah), mezclar(CARD, GRIS, 0.32), 1, AA)
+    rmax = min(aw, ah) // 2
+    cv2.circle(img, (cx, cy), rmax // 2, mezclar(CARD, GRIS, 0.2), 1, AA)
+    cv2.circle(img, (cx, cy), rmax, mezclar(CARD, GRIS, 0.2), 1, AA)
+    texto(img, "+X", (ax0 + aw - 6, cy - 6), 0.34, GRIS, 1, ancla="der")
+    texto(img, "+Y", (cx + 6, ay0 + 13), 0.34, GRIS, 1)
+    texto(img, "ORIGEN (0,0)", (ax0 + 6, ay0 + ah - 6), 0.32, GRIS_TENUE, 1, espaciado=1)
+
+    x, y, w, h = R_EVENTO
+    titulo_tarjeta(img, x, y, "EVENTO Y REGISTRO")
+    cw = (w - 40 - 12) // 2
+    for k, etiqueta in enumerate(("IZQUIERDA (-X)", "DERECHA (+X)", "ABAJO (-Y)", "ARRIBA (+Y)")):
+        cxk = x + 20 + (k % 2) * (cw + 12)
+        cyk = y + 82 + (k // 2) * 64
+        tarjeta(img, cxk, cyk, cw, 52, 12, relleno=CARD_OSCURA, borde=mezclar(CARD_BORDE, CARD, 0.4),
+                alpha=1.0, brillo=0.0)
+        texto(img, etiqueta, (cxk + 12, cyk + 19), 0.32, GRIS, 1, espaciado=1)
+    cv2.line(img, (x + 20, y + 208), (x + w - 20, y + 208), mezclar(CARD, GRIS, 0.22), 1, AA)
+    texto(img, "PUNTOS DE SEGUIMIENTO", (x + 20, y + 229), 0.36, GRIS, 1, espaciado=1)
+    texto(img, "EVENTOS REGISTRADOS", (x + 20, y + 248), 0.36, GRIS, 1, espaciado=1)
+
+    x, y, w, h = R_CAM
+    titulo_tarjeta(img, x, y, "CAMARA EN USO")
+    chip(img, x + w - 20, y + 14, "ACTIVA", VERDE, ancla="der", punto=False)
+    icono_camara(img, x + 22, y + 44, 46, 34, CIAN)
+    nombre = recortar(info["nombre"].upper(), 0.62, 262)
+    texto(img, nombre, (x + 86, y + 62), 0.62, BLANCO, 1)
+    sub = f"INDICE #{info['indice']}   |   BACKEND {info['backend'].upper()}"
+    if not info["nombre_detectado"]:
+        sub += "   |   NOMBRE N/D"
+    texto(img, sub, (x + 86, y + 84), 0.34, GRIS, 1, espaciado=1)
+    barra(img, x + 22, y + 98, w - 44, 8, mezclar(CARD, GRIS, 0.20))
+    nominal = f"NOMINAL {info['fps_nominal']:.0f} Hz" if info["fps_nominal"] > 0 else "NOMINAL N/D"
+    texto(img, nominal, (x + 22, y + 124), 0.34, GRIS, 1, espaciado=1)
+    cv2.line(img, (x + 22, y + 136), (x + w - 22, y + 136), mezclar(CARD, GRIS, 0.22), 1, AA)
+    col_w = (w - 44) // 2
+    for i, (etiqueta, valor) in enumerate(info["props"]):
+        px = x + 22 + (i % 2) * col_w
+        py = y + 160 + (i // 2) * 34
+        texto(img, etiqueta, (px, py), 0.32, GRIS_TENUE, 1, espaciado=1)
+        nd = valor == "N/D"
+        texto(img, valor, (px, py + 17), 0.52, GRIS_TENUE if nd else BLANCO, 1)
+    cv2.line(img, (x + 22 + col_w - 12, y + 148), (x + 22 + col_w - 12, y + h - 18), mezclar(CARD, GRIS, 0.14), 1, AA)
+
+    x, y, w, h = R_INT
+    titulo_tarjeta(img, x, y, "INTENSIDAD DE MOVIMIENTO  (px / cuadro)")
+    bx0, by0, bw, bh = PLOT_INT
+    seg = bh / 4.0
+    for i, col in enumerate(COLORES_SEGMENTOS):
+        y_top, y_bot = int(by0 + bh - (i + 1) * seg), int(by0 + bh - i * seg)
+        cv2.rectangle(img, (bx0, y_top), (bx0 + bw, y_bot), mezclar(CARD, col, 0.13), -1)
+        cv2.line(img, (bx0, y_top), (bx0 + bw, y_top), mezclar(CARD, col, 0.38), 1, AA)
+    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{UMBRAL_FUERTE_PX:g}", f"{UMBRAL_TERREMOTO_PX:g}"), start=1):
+        texto(img, etiqueta, (bx0 + bw - 6, int(by0 + bh - i * seg) - 5), 0.33, GRIS, 1, ancla="der")
+
+    texto(img, "EN LA CAMARA:  CLIC IZQ = PUNTO SOBRE OBJETO    CLIC DER = QUITAR    |    TECLAS:  C AUTO    P PUNTOS    R RESET    Q SALIR",
+          (M, H_UI - 16), 0.36, GRIS_TENUE, 1, espaciado=1)
+    return img
+
+
+def _tarjeta_eje(img, rect, valor, color, nombres, claves):
+    x, y, w, h = rect
+    if valor > 0.25:
+        d, etiqueta = claves[1], nombres[1]
+    elif valor < -0.25:
+        d, etiqueta = claves[0], nombres[0]
+    else:
+        d, etiqueta = "cero", "CENTRO"
+    tw = texto(img, f"{valor:+.2f}", (x + 24, y + 78), 1.3, color, 2, sombra=True)
+    texto(img, "px", (x + 24 + tw + 8, y + 78), 0.5, GRIS, 1)
+    flecha_dir(img, x + w - 52, y + 56, 24, d, color)
+    texto(img, etiqueta, (x + w - 52, y + 94), 0.34, GRIS, 1, espaciado=1, ancla="centro")
+
+
+def dibujar_interfaz(
+    img, trayectoria, historial, estado, nivel, color, gauge_t, t, pos_x, pos_y, intensidad,
+    fps_real, info, modo_manual, cant_puntos, grabando, dur_rec, picos, n_eventos
 ):
-    H, W = frame.shape[:2]
-    s = max(0.6, W / 960.0)
-
-    def S(v):
-        return int(round(v * s))
-
     pulso = 0.5 + 0.5 * math.sin(t * 2 * math.pi * (1.6 if nivel == 3 else 0.8))
-    m = S(24)
+
+    rx, ry, rw, rh = R_RELOJ
+    texto(img, time.strftime("%H:%M:%S"), (rx + rw // 2, ry + 29), 0.82, BLANCO, 1, ancla="centro")
+    texto(img, time.strftime("%d/%m/%Y"), (rx + rw // 2, ry + 47), 0.36, GRIS, 1, espaciado=1, ancla="centro")
+    if grabando:
+        mm, ss = int(dur_rec) // 60, int(dur_rec) % 60
+        chip(img, rx - 12, M + 15, f"REC  {mm:02d}:{ss:02d}", ROJO, ancla="der", pulso=pulso)
+    else:
+        chip(img, rx - 12, M + 15, "MONITOREANDO", VERDE, ancla="der", pulso=pulso)
 
     if nivel == 3:
-        vineta_alerta(frame, ROJO, 0.55 + 0.45 * pulso)
-        borde_col = mezclar(oscurecer(ROJO, 0.55), ROJO, pulso)
-        cv2.rectangle(frame, (0, 0), (W - 1, H - 1), borde_col, S(6))
+        bw, bh = 340, 40
+        tarjeta(img, 450, M + 8, bw, bh, bh // 2, relleno=mezclar(CARD_OSCURA, ROJO, 0.55 + 0.35 * pulso),
+                borde=ROJO, alpha=0.95, brillo=0.0)
+        texto(img, "ALERTA: TERREMOTO", (450 + bw // 2, M + 8 + bh // 2 + 7), 0.78, BLANCO, 2,
+              ancla="centro", sombra=True)
 
-    pw, ph = S(420), S(195)
-    panel_vidrio(frame, m, m, pw, ph, S(18))
-    x0 = m + S(24)
-
-    texto(frame, "MONITOREO SISMICO CARTESIANO", (x0, m + S(34)), 0.46 * s, GRIS, 1, espaciado=S(2), sombra=False)
-
-    cx, cy = m + pw - S(28), m + S(29)
-    radio_halo = S(5) + int(S(6) * pulso)
-    cv2.circle(frame, (cx, cy), radio_halo, oscurecer(color, 0.25 + 0.5 * (1 - pulso)), 1, AA)
-    cv2.circle(frame, (cx, cy), S(5), color, -1, AA)
-
-    esc_v, gr_v = 1.05 * s, max(2, S(2))
-    base_y = m + S(82)
-
-    txt_x = f"X: {pos_x:+.2f}"
-    dir_x = "DER" if pos_x > 0.5 else ("IZQ" if pos_x < -0.5 else "0")
-    tw_x = texto(frame, txt_x, (x0, base_y), esc_v, color, gr_v, sombra=True)
-    texto(frame, f"px ({dir_x})", (x0 + tw_x + S(8), base_y), 0.48 * s, GRIS, 1, sombra=False)
-
-    x_col2 = x0 + S(195)
-    txt_y = f"Y: {pos_y:+.2f}"
-    dir_y = "ARR" if pos_y > 0.5 else ("ABJ" if pos_y < -0.5 else "0")
-    tw_y = texto(frame, txt_y, (x_col2, base_y), esc_v, color, gr_v, sombra=True)
-    texto(frame, f"px ({dir_y})", (x_col2 + tw_y + S(8), base_y), 0.48 * s, GRIS, 1, sombra=False)
-
-    texto(frame, "POSICION DESDE ORIGEN (0,0)", (x0, m + S(122)), 0.42 * s, GRIS, 1, espaciado=S(2), sombra=False)
-
-    gx0, gy0 = x0, m + S(138)
-    ancho_total = pw - 2 * S(24)
-    hueco = S(4)
-    seg_w = (ancho_total - 3 * hueco) // 4
-    alto_barra = max(6, S(10))
-    for i, col in enumerate(COLORES_SEGMENTOS):
-        sx = gx0 + i * (seg_w + hueco)
-        barra(frame, sx, gy0, seg_w, alto_barra, mezclar(PANEL, col, 0.28))
-        if gauge_t > i:
-            barra(frame, sx, gy0, max(alto_barra, int(seg_w * min(1.0, gauge_t - i))), alto_barra, col)
-    i = min(int(gauge_t), 3)
-    frac = 1.0 if gauge_t >= 4 else gauge_t - i
-    xm = gx0 + i * (seg_w + hueco) + int(frac * seg_w)
-    ym = gy0 + alto_barra // 2
-    cv2.circle(frame, (xm, ym), S(8), (20, 14, 10), -1, AA)
-    cv2.circle(frame, (xm, ym), S(6), BLANCO, -1, AA)
-
-    marcas = [("0", gx0, "izq"), (f"{UMBRAL_VIENTO:g}", gx0 + seg_w + hueco // 2, "centro"),
-              (f"{UMBRAL_FUERTE:g}", gx0 + 2 * seg_w + hueco + hueco // 2, "centro"),
-              (f"{UMBRAL_TERREMOTO:g}", gx0 + 3 * seg_w + 2 * hueco + hueco // 2, "centro")]
-    for etiqueta, mx, ancla in marcas:
-        texto(frame, etiqueta, (mx, gy0 + alto_barra + S(18)), 0.36 * s, oscurecer(GRIS, 0.8), 1,
-              ancla=ancla, sombra=False)
-
+    x, y, w, h = R_ESTADO
     nombre, _, sub = estado.partition(" - ")
     nombre = nombre.upper()
-    esc_n, esc_sub = 0.62 * s, 0.4 * s
-    w_n = ancho_texto(nombre, esc_n, 1)
-    w_s = ancho_texto(sub, esc_sub, 1, S(2)) if sub else 0
-    bw = S(18) + S(14) + S(12) + w_n + ((S(16) + w_s) if sub else 0) + S(20)
-    bh = S(40)
-    bx, by = m, m + ph + S(12)
-    k = 0.30 + (0.30 * pulso if nivel == 3 else 0.0)
-    panel_vidrio(frame, bx, by, bw, bh, bh // 2, tinte=mezclar(PANEL, color, k), alpha=0.72)
-    cv2.circle(frame, (bx + S(26), by + bh // 2), S(6), color, -1, AA)
-    px = bx + S(26) + S(6) + S(12)
-    texto(frame, nombre, (px, by + bh // 2 + S(7)), esc_n, BLANCO, 1)
+    if not sub and nivel == 0:
+        sub = "SIN MOVIMIENTO DE OBJETOS"
+    cxp, cyp = x + 44, y + 64
+    cv2.circle(img, (cxp, cyp), 11 + int(7 * pulso), oscurecer(color, 0.25 + 0.5 * (1 - pulso)), 1, AA)
+    cv2.circle(img, (cxp, cyp), 9, color, -1, AA)
+    texto(img, nombre, (x + 74, y + 74), 1.1, BLANCO, 2, sombra=True)
     if sub:
-        texto(frame, sub, (px + w_n + S(16), by + bh // 2 + S(5)), esc_sub, mezclar(BLANCO, color, 0.35), 1,
-              espaciado=S(2), sombra=False)
+        texto(img, sub, (x + 75, y + 97), 0.38, mezclar(BLANCO, color, 0.40), 1, espaciado=2)
+    texto(img, "INTENSIDAD  (px / cuadro)", (x + w - 28, y + 50), 0.34, GRIS, 1, espaciado=1, ancla="der")
+    texto(img, f"{intensidad:.2f}", (x + w - 28, y + 88), 1.4, color, 2, ancla="der", sombra=True)
 
-    cw, ch = S(150), S(58)
-    panel_vidrio(frame, W - m - cw, m, cw, ch, S(14))
-    texto(frame, time.strftime("%H:%M:%S"), (W - m - cw + S(18), m + S(30)), 0.8 * s, BLANCO, 1)
-    texto(frame, time.strftime("%d/%m/%Y"), (W - m - cw + S(18), m + S(48)), 0.4 * s, GRIS, 1,
-          espaciado=S(1), sombra=False)
+    for i, col in enumerate(COLORES_SEGMENTOS):
+        if gauge_t > i:
+            sx = GAUGE_X + i * (SEG_W + HUECO)
+            barra(img, sx, GAUGE_Y, max(GAUGE_H, int(SEG_W * min(1.0, gauge_t - i))), GAUGE_H, col)
+    i = min(int(gauge_t), 3)
+    frac = 1.0 if gauge_t >= 4 else gauge_t - i
+    xm = GAUGE_X + i * (SEG_W + HUECO) + int(frac * SEG_W)
+    ym = GAUGE_Y + GAUGE_H // 2
+    cv2.circle(img, (xm, ym), 9, (20, 14, 10), -1, AA)
+    cv2.circle(img, (xm, ym), 6, BLANCO, -1, AA)
 
-    color_etiqueta = ROJO if cant_puntos == 0 else (CIAN if modo_manual else GRIS)
-    etiqueta_pts = f"PUNTOS {'MANUAL' if modo_manual else 'AUTO'}: {cant_puntos}"
-    texto(frame, etiqueta_pts, (W - m, m + ch + S(22)), 0.42 * s, color_etiqueta, 1,
-          espaciado=S(1), ancla="der", sombra=False)
+    _tarjeta_eje(img, R_EJE_X, pos_x, color, ("IZQ", "DER"), ("izq", "der"))
+    _tarjeta_eje(img, R_EJE_Y, pos_y, color, ("ABAJO", "ARRIBA"), ("abj", "arr"))
 
+    ax0, ay0, aw, ah = PLOT_TRAY
+    cx, cy = ax0 + aw // 2, ay0 + ah // 2
+    pts = list(trayectoria)
+    rango = 10.0
+    if pts:
+        rango = max(10.0, 1.25 * max(max(abs(px), abs(py)) for px, py in pts))
+    k = min(aw / 2, ah / 2) / rango
+
+    def a_pantalla(px, py):
+        return int(cx + px * k), int(cy - py * k)
+
+    n = len(pts)
+    for j in range(1, n):
+        cv2.line(img, a_pantalla(*pts[j - 1]), a_pantalla(*pts[j]),
+                 mezclar(CARD, color, 0.15 + 0.85 * j / n), 2, AA)
+    if pts:
+        ux, uy = a_pantalla(*pts[-1])
+        cv2.circle(img, (ux, uy), 9, (20, 14, 10), -1, AA)
+        cv2.circle(img, (ux, uy), 6, color, -1, AA)
+        cv2.circle(img, (ux, uy), 2, BLANCO, -1, AA)
+    texto(img, f"+-{rango:.0f} px", (ax0 + aw - 6, ay0 + ah - 6), 0.32, GRIS_TENUE, 1, ancla="der")
+
+    x, y, w, h = R_EVENTO
     if grabando:
-        rw, rh = S(185), S(34)
-        rx, ry = W - m - rw, m + ch + S(34)
-        panel_vidrio(frame, rx, ry, rw, rh, rh // 2, tinte=mezclar(PANEL, ROJO, 0.45), alpha=0.80)
-        if int(t * 2) % 2 == 0:
-            cv2.circle(frame, (rx + S(18), ry + rh // 2), S(5), ROJO, -1, AA)
-        texto(frame, f"REC  MAX {pico_evento:.1f}px", (rx + S(30), ry + rh // 2 + S(5)), 0.40 * s, BLANCO, 1,
-              espaciado=S(1), sombra=False)
+        mm, ss = int(dur_rec) // 60, int(dur_rec) % 60
+        chip(img, x + 20, y + 40, f"GRABANDO  {mm:02d}:{ss:02d}", ROJO, pulso=pulso)
+    else:
+        chip(img, x + 20, y + 40, "SIN EVENTO", GRIS, punto=False)
+    texto(img, f"PICO {max(picos):.1f} px", (x + w - 20, y + 58), 0.40, BLANCO, 1, espaciado=1, ancla="der")
+    cw = (w - 40 - 12) // 2
+    for kk, v in enumerate(picos):
+        cxk = x + 20 + (kk % 2) * (cw + 12)
+        cyk = y + 82 + (kk // 2) * 64
+        tw = texto(img, f"{v:.1f}", (cxk + 12, cyk + 43), 0.66, color if v > 0 else GRIS_TENUE, 1)
+        texto(img, "px", (cxk + 12 + tw + 6, cyk + 43), 0.36, GRIS, 1)
+    modo_txt = "MANUAL" if modo_manual else "AUTO"
+    col_pts = ROJO if cant_puntos == 0 else (CIAN if modo_manual else BLANCO)
+    texto(img, f"{cant_puntos}   {modo_txt}", (x + w - 20, y + 229), 0.40, col_pts, 1, espaciado=1, ancla="der")
+    texto(img, f"{n_eventos}", (x + w - 20, y + 248), 0.46, BLANCO, 1, ancla="der")
+
+    x, y, w, h = R_CAM
+    ref = info["fps_nominal"] if info["fps_nominal"] > 0 else 30.0
+    if fps_real >= 0.9 * ref:
+        col_fps = VERDE
+    elif fps_real >= 0.6 * ref:
+        col_fps = AMARILLO
+    else:
+        col_fps = ROJO
+    texto(img, f"{fps_real:.1f}", (x + w - 22, y + 72), 1.2, col_fps, 2, ancla="der", sombra=True)
+    texto(img, "FPS  /  Hz", (x + w - 22, y + 92), 0.36, GRIS, 1, espaciado=1, ancla="der")
+    ratio = max(0.0, min(1.0, fps_real / ref))
+    barra(img, x + 22, y + 98, max(8, int((w - 44) * ratio)), 8, col_fps)
+    texto(img, f"{ratio * 100:.0f}% DEL NOMINAL", (x + w - 22, y + 124), 0.34, GRIS, 1, espaciado=1, ancla="der")
+
+    bx0, by0, bw, bh = PLOT_INT
+    vals = list(historial)
+    if len(vals) >= 2:
+        paso = bw / max(1, (historial.maxlen or len(vals)) - 1)
+        xs = [bx0 + bw - (len(vals) - 1 - j) * paso for j in range(len(vals))]
+        ys = [by0 + bh - (pos_gauge(v) / 4.0) * bh for v in vals]
+        linea = np.array(list(zip(xs, ys)), np.int32)
+        poly = np.vstack([linea, [[int(xs[-1]), by0 + bh], [int(xs[0]), by0 + bh]]]).astype(np.int32)
+        roi = img[by0:by0 + bh + 1, bx0:bx0 + bw + 1]
+        ov = roi.copy()
+        cv2.fillPoly(ov, [poly - np.array([bx0, by0], np.int32)], color)
+        cv2.addWeighted(ov, 0.28, roi, 0.72, 0, roi)
+        cv2.polylines(img, [linea.reshape(-1, 1, 2)], False, color, 2, AA)
+        cv2.circle(img, (int(xs[-1]), int(ys[-1])), 5, color, -1, AA)
+        cv2.circle(img, (int(xs[-1]), int(ys[-1])), 5, BLANCO, 1, AA)
 
     if nivel == 3:
-        bw2, bh2 = S(440), S(64)
-        panel_vidrio(frame, (W - bw2) // 2, H - m - bh2, bw2, bh2, S(16),
-                     tinte=mezclar(PANEL, ROJO, 0.55 + 0.35 * pulso), alpha=0.82)
-        texto(frame, "TERREMOTO", ((W) // 2, H - m - bh2 // 2 + S(12)), 1.25 * s, BLANCO, max(2, S(2)),
-              ancla="centro", sombra=True)
-    elif mostrar_ayuda:
-        texto(frame, "IZQ: PONER   DER: QUITAR   C: AUTO   P: PUNTOS   M: PAUSAR   Q: SALIR",
-              (W // 2, H - S(16)), 0.36 * s, oscurecer(GRIS, 0.9), 1, espaciado=S(1), ancla="centro", sombra=True)
+        vineta_alerta(img, ROJO, 0.55 + 0.45 * pulso)
+        cv2.rectangle(img, (0, 0), (W_UI - 1, H_UI - 1), mezclar(oscurecer(ROJO, 0.55), ROJO, pulso), 6)
 
 
-def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10):
+def detectar_personas_cajas(gray):
+    """Devuelve cajas (x1, y1, x2, y2) expandidas de personas detectadas en la escena."""
+    h, w = gray.shape
+    escala = 0.5 if w >= 640 else 1.0
+    if escala != 1.0:
+        peq = cv2.resize(gray, (int(w * escala), int(h * escala)))
+    else:
+        peq = gray
+
+    rects, _ = hog_persona.detectMultiScale(
+        peq, winStride=(8, 8), padding=(8, 8), scale=1.05
+    )
+    cajas = []
+    for (rx, ry, rw, rh) in rects:
+        x1 = max(0, int(rx / escala) - 10)
+        y1 = max(0, int(ry / escala) - 10)
+        x2 = min(w, int((rx + rw) / escala) + 10)
+        y2 = min(h, int((ry + rh) / escala) + 10)
+        cajas.append((x1, y1, x2, y2))
+    return cajas
+
+
+def punto_en_persona(x, y, cajas_personas):
+    for (x1, y1, x2, y2) in cajas_personas:
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            return True
+    return False
+
+
+def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10, cajas_personas=None):
     H, W = gray.shape
     filas, cols = 2, 5
     celda_h, celda_w = H // filas, W // cols
     margen_borde = 20
+    cajas_personas = cajas_personas or []
 
     existentes_2d = (
         puntos_existentes.reshape(-1, 2)
@@ -301,6 +708,9 @@ def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10):
 
             mascara = np.zeros_like(gray)
             mascara[y1:y2, x1:x2] = 255
+            for (px1, py1, px2, py2) in cajas_personas:
+                cv2.rectangle(mascara, (px1, py1), (px2, py2), 0, -1)
+
             pt = cv2.goodFeaturesToTrack(
                 gray, mask=mascara, maxCorners=1, qualityLevel=0.01, minDistance=15, blockSize=7
             )
@@ -314,13 +724,20 @@ def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10):
             if len(nuevos_pts) > 0
             else existentes_2d
         )
+        mascara_global = np.ones_like(gray) * 255
+        for (px1, py1, px2, py2) in cajas_personas:
+            cv2.rectangle(mascara_global, (px1, py1), (px2, py2), 0, -1)
+
         extras = cv2.goodFeaturesToTrack(
-            gray, maxCorners=max_puntos * 2, qualityLevel=0.01, minDistance=20, blockSize=7
+            gray, mask=mascara_global, maxCorners=max_puntos * 2, qualityLevel=0.01, minDistance=20, blockSize=7
         )
         if extras is not None:
             for e in extras:
                 if len(existentes_2d) + len(nuevos_pts) >= max_puntos:
                     break
+                ex, ey = e.ravel()
+                if punto_en_persona(ex, ey, cajas_personas):
+                    continue
                 if len(todos_actuales) == 0 or np.min(np.linalg.norm(todos_actuales - e.ravel(), axis=1)) > 20:
                     nuevos_pts.append(e)
                     todos_actuales = np.vstack([todos_actuales, e.reshape(1, 2)])
@@ -334,33 +751,49 @@ def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10):
     return puntos_existentes
 
 
-def anclar_mejor_esquina(gray, x, y, radio=15):
-    H, W = gray.shape
-    x1 = max(10, int(x) - radio)
-    y1 = max(10, int(y) - radio)
-    x2 = min(W - 10, int(x) + radio)
-    y2 = min(H - 10, int(y) + radio)
-    if x2 <= x1 or y2 <= y1:
-        return np.array([[[float(x), float(y)]]], dtype=np.float32)
-
-    mascara = np.zeros_like(gray)
-    mascara[y1:y2, x1:x2] = 255
-    pt = cv2.goodFeaturesToTrack(
-        gray, mask=mascara, maxCorners=1, qualityLevel=0.01, minDistance=5, blockSize=7
-    )
-    if pt is not None:
-        return pt.astype(np.float32).reshape(1, 1, 2)
-    return np.array([[[float(x), float(y)]]], dtype=np.float32)
+def contar_oscilaciones(vectores, umbral):
+    """Cuenta cuantas veces el movimiento cambia de sentido (vaiven sismico)."""
+    if len(vectores) < 2:
+        return 0
+    arr = np.array(vectores)
+    eje = arr[:, 0] if np.ptp(arr[:, 0]) > np.ptp(arr[:, 1]) else arr[:, 1]
+    signos = np.sign(eje[np.abs(eje) >= umbral])
+    if len(signos) < 2:
+        return 0
+    return int(np.sum(np.diff(signos) != 0))
 
 
-def evaluar_nivel(mag):
-    if mag > UMBRAL_TERREMOTO:
+def decidir_sismo(es_coherente, magnitud, pts_en_mov, n_visibles, n_total, oscilaciones, sismo_en_curso):
+    """
+    Un movimiento es sismico solo si:
+      - los puntos que SI ven su objeto se mueven juntos (movimiento rigido),
+      - hay suficientes puntos sin tapar para opinar (si una persona tapa la mayoria, no se decide),
+      - el movimiento hace vaiven (cambia de sentido), como un sismo y no como un empujon o alguien
+        que pasa; una vez confirmado el sismo se mantiene mientras siga moviendose.
+    """
+    if not es_coherente or n_total <= 0 or magnitud < UMBRAL_MOVIMIENTO_EJE:
+        return False
+    if n_total >= 2:
+        minimo = max(2, int(math.ceil(MIN_FRACCION_VISIBLE * n_total)))
+        if n_visibles < minimo:
+            return False
+    if pts_en_mov < min(MIN_PUNTOS_COLECTIVOS, max(1, n_visibles)):
+        return False
+    return oscilaciones >= MIN_INVERSIONES_SISMO or sismo_en_curso
+
+
+def evaluar_nivel(mag, ancho_img=640, fps=30.0):
+    """Clasifica el tipo de sismo segun magnitud y velocidad relativa de movimiento de objetos."""
+    if mag <= 0.0:
+        return "Normal", VERDE, 0
+
+    vel_relativa = (mag / float(max(1, ancho_img))) * fps * 100.0
+
+    if mag >= UMBRAL_TERREMOTO_PX or vel_relativa >= 22.0:
         return "TERREMOTO - ALERTA ROJA", ROJO, 3
-    if mag > UMBRAL_FUERTE:
+    if mag >= UMBRAL_FUERTE_PX or vel_relativa >= 8.0:
         return "Sismo Fuerte - ALERTA NARANJA", NARANJA, 2
-    if mag > 0.0:
-        return "Sismo Leve - ALERTA AMARILLA", AMARILLO, 1
-    return "Normal", VERDE, 0
+    return "Sismo Leve - ALERTA AMARILLA", AMARILLO, 1
 
 
 def nombre_nivel_corto(nivel):
@@ -391,7 +824,7 @@ ENCABEZADOS_CSV = [
 
 
 def centrar_celdas(valores):
-    anchos_excel = [10, 12, 10, 10, 10, 11, 14, 14, 14, 14, 45]
+    anchos_excel = [10, 12, 10, 10, 10, 16, 14, 14, 14, 14, 45]
     fila_centrada = []
     for i, val in enumerate(valores):
         ancho = anchos_excel[i] if i < len(anchos_excel) else len(str(val)) + 4
@@ -423,71 +856,291 @@ def guardar_evento_csv(fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_i
     num_evento = obtener_siguiente_num_evento()
     fecha_linda = time.strftime("%d/%m/%Y", time.strptime(fecha_ini, "%Y-%m-%d"))
 
-    fila = centrar_celdas([
-        f"#{num_evento:03d}",
-        fecha_linda,
-        hora_ini,
-        hora_fin,
-        f"{duracion:.2f} s",
-        clasificacion_csv(nivel_max),
-        f"-{max_izq:.2f} px",
-        f"+{max_der:.2f} px",
-        f"-{max_abj:.2f} px",
-        f"+{max_arr:.2f} px",
-        nombre_archivo,
-    ])
+    with open(ARCHIVO_REGISTRO_CSV, mode="a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f, delimiter=";")
+        writer.writerow(centrar_celdas([
+            f"#{num_evento:03d}",
+            fecha_linda,
+            hora_ini,
+            hora_fin,
+            f"{duracion:.2f} s",
+            clasificacion_csv(nivel_max),
+            f"-{max_izq:.2f} px",
+            f"+{max_der:.2f} px",
+            f"-{max_abj:.2f} px",
+            f"+{max_arr:.2f} px",
+            nombre_archivo,
+        ]))
 
+
+def extraer_patron(gray, x, y, radio=14):
+    """Guarda un parche (patron visual) alrededor de (x, y) en escala de grises."""
+    h, w = gray.shape
+    cx, cy = int(round(x)), int(round(y))
+    x1, x2 = max(0, cx - radio), min(w, cx + radio + 1)
+    y1, y2 = max(0, cy - radio), min(h, cy + radio + 1)
+    if (x2 - x1) < 9 or (y2 - y1) < 9:
+        return None
+    return gray[y1:y2, x1:x2].copy()
+
+
+def similitud_en_posicion(gray, patron, x, y):
+    """Calcula que tan parecido es el patron guardado al entorno en (x, y) [0.0 a 1.0]."""
+    if patron is None:
+        return 0.0
+    ph, pw = patron.shape
+    h, w = gray.shape
+    cx, cy = int(round(x)), int(round(y))
+    x1 = cx - pw // 2
+    y1 = cy - ph // 2
+    x2 = x1 + pw
+    y2 = y1 + ph
+    if x1 < 0 or y1 < 0 or x2 > w or y2 > h:
+        return 0.0
+    parche = gray[y1:y2, x1:x2]
+    res = cv2.matchTemplate(parche, patron, cv2.TM_CCOEFF_NORMED)
+    return float(max(0.0, min(1.0, res[0, 0])))
+
+
+def buscar_patron_cerca(gray, patron, x_ref, y_ref, ventana_busqueda=28):
+    """Busca el patron guardado en un radio alrededor de (x_ref, y_ref)."""
+    if patron is None:
+        return x_ref, y_ref, 0.0
+    ph, pw = patron.shape
+    h, w = gray.shape
+    cx, cy = int(round(x_ref)), int(round(y_ref))
+
+    bx1 = max(0, cx - pw // 2 - ventana_busqueda)
+    by1 = max(0, cy - ph // 2 - ventana_busqueda)
+    bx2 = min(w, cx + pw // 2 + ventana_busqueda + 1)
+    by2 = min(h, cy + ph // 2 + ventana_busqueda + 1)
+
+    roi = gray[by1:by2, bx1:bx2]
+    if roi.shape[0] < ph or roi.shape[1] < pw:
+        return x_ref, y_ref, similitud_en_posicion(gray, patron, x_ref, y_ref)
+
+    res = cv2.matchTemplate(roi, patron, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    px = float(bx1 + max_loc[0] + pw // 2)
+    py = float(by1 + max_loc[1] + ph // 2)
+    return px, py, float(max(0.0, min(1.0, max_val)))
+
+
+def seguir_puntos_con_patrones(
+    prev_gray, curr_gray, p0, coords_ancla, patrones, patrones_base, estados_oclusion,
+    lk_params, error_max, w_img, h_img, umbral_mov_eje, cajas_personas=None
+):
+    """
+    Sigue los puntos y decide cuales estan REALMENTE viendo su objeto.
+
+    estados_oclusion[i] == 0 -> el punto ve su objeto y participa en la deteccion.
+    estados_oclusion[i] >  0 -> el punto esta TAPADO (persona, mano, objeto...): se queda
+                                congelado donde estaba y no vota. Para volver a participar
+                                debe ver su patron ORIGINAL CUADROS_RECUPERACION cuadros seguidos.
+    """
+    cajas_personas = cajas_personas or []
+    pts_prev = p0.reshape(-1, 2)
+    n = len(pts_prev)
+
+    while len(coords_ancla) < n:
+        idx = len(coords_ancla)
+        pat_ini = extraer_patron(prev_gray, pts_prev[idx, 0], pts_prev[idx, 1])
+        coords_ancla.append(np.round(pts_prev[idx]).astype(np.float32))
+        patrones.append(pat_ini.copy() if pat_ini is not None else None)
+        patrones_base.append(pat_ini.copy() if pat_ini is not None else None)
+        estados_oclusion.append(0)
+
+    # Flujo optico hacia adelante
+    p1, st, err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, p0, None, **lk_params)
+    if p1 is None or st is None:
+        p1 = p0.copy()
+        st = np.zeros((n, 1), dtype=np.uint8)
+        err = np.full((n, 1), error_max * 2.0, dtype=np.float32)
+
+    ok_lk = st.ravel() == 1
+    if err is not None:
+        ok_lk = ok_lk & (err.ravel() < error_max)
+
+    # Flujo optico de vuelta: si algo que se mueve (una persona) arrastra el punto,
+    # el camino de ida y vuelta no coincide y el punto se considera tapado.
     try:
-        with open(ARCHIVO_REGISTRO_CSV, mode="a", newline="", encoding="utf-8-sig") as f:
-            csv.writer(f, delimiter=";").writerow(fila)
-    except PermissionError:
-        respaldo = os.path.join(CARPETA_GRABACIONES, "registro_sismos_respaldo.csv")
-        with open(respaldo, mode="a", newline="", encoding="utf-8-sig") as f:
-            csv.writer(f, delimiter=";").writerow(fila)
-        print(f"AVISO: no se pudo escribir {ARCHIVO_REGISTRO_CSV} (¿está abierto en Excel?). "
-              f"El evento quedó en {respaldo}")
+        p0_vuelta, st_v, _ = cv2.calcOpticalFlowPyrLK(curr_gray, prev_gray, p1, None, **lk_params)
+        fb = np.linalg.norm(p0_vuelta.reshape(-1, 2) - pts_prev, axis=1)
+        ok_fb = (st_v.ravel() == 1) & (fb < ERROR_FB_MAX)
+    except Exception:
+        ok_fb = np.ones(n, dtype=bool)
+
+    pts_lk = p1.reshape(-1, 2)
+    pts_finales = np.zeros_like(pts_prev)
+    desplazamientos_activos = []
+    puntos_en_mov = 0
+
+    UMBRAL_SIMILITUD_PATRON = 0.52
+
+    for i in range(n):
+        ancla = coords_ancla[i]
+        patron = patrones[i]
+        patron_ref = patrones_base[i] if i < len(patrones_base) and patrones_base[i] is not None else patron
+
+        # ---- Punto TAPADO: se queda quieto en su ancla hasta ver de nuevo su objeto ----
+        if estados_oclusion[i] > 0:
+            px, py, sim = buscar_patron_cerca(curr_gray, patron_ref, ancla[0], ancla[1], ventana_busqueda=30)
+            if sim >= UMBRAL_RECUPERACION and not punto_en_persona(px, py, cajas_personas):
+                estados_oclusion[i] -= 1
+                if estados_oclusion[i] <= 0:
+                    # Reenganche silencioso: no vota en este cuadro (no sabemos cuanto se movio tapado)
+                    estados_oclusion[i] = 0
+                    nuevo = np.array([px, py], dtype=np.float32)
+                    coords_ancla[i] = nuevo.copy()
+                    pts_finales[i] = nuevo
+                    continue
+            else:
+                estados_oclusion[i] = CUADROS_RECUPERACION
+            pts_finales[i] = ancla.copy()
+            continue
+
+        obstruido = (
+            punto_en_persona(ancla[0], ancla[1], cajas_personas)
+            or punto_en_persona(pts_lk[i, 0], pts_lk[i, 1], cajas_personas)
+        )
+        en_borde = (10 <= pts_lk[i, 0] < w_img - 10) and (10 <= pts_lk[i, 1] < h_img - 10)
+
+        if obstruido or not ok_lk[i] or not ok_fb[i] or not en_borde:
+            estados_oclusion[i] = CUADROS_RECUPERACION
+            pts_finales[i] = ancla.copy()
+            continue
+
+        px_b, py_b, sim_act = buscar_patron_cerca(curr_gray, patron, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
+        _, _, sim_ref = buscar_patron_cerca(curr_gray, patron_ref, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
+        sim_b = max(sim_act, sim_ref)
+
+        if punto_en_persona(px_b, py_b, cajas_personas) or sim_b < UMBRAL_SIMILITUD_PATRON:
+            estados_oclusion[i] = CUADROS_RECUPERACION
+            pts_finales[i] = ancla.copy()
+            continue
+
+        cand = np.array([px_b, py_b], dtype=np.float32)
+        disp = cand - ancla
+        mag_disp = float(np.linalg.norm(disp))
+
+        if mag_disp < umbral_mov_eje:
+            pts_finales[i] = ancla.copy()
+            desplazamientos_activos.append(np.array([0.0, 0.0], dtype=np.float32))
+        else:
+            pts_finales[i] = cand
+            coords_ancla[i] = cand.copy()
+            # Solo se actualiza el patron si todavia se parece al ORIGINAL (asi nunca "aprende" a una persona)
+            if sim_ref >= UMBRAL_ACTUALIZAR_PATRON:
+                nuevo_pat = extraer_patron(curr_gray, cand[0], cand[1])
+                if nuevo_pat is not None:
+                    patrones[i] = nuevo_pat
+            desplazamientos_activos.append(disp)
+
+    vector_mov = np.array([0.0, 0.0], dtype=np.float32)
+    movimiento_bruto = 0.0
+    es_coherente = False
+    n_visibles = len(desplazamientos_activos)
+
+    if n_visibles >= 1:
+        arr_disp = np.array(desplazamientos_activos, dtype=np.float32)
+        mediana_vec = np.median(arr_disp, axis=0)
+        mag_mediana = float(np.linalg.norm(mediana_vec))
+
+        if mag_mediana >= umbral_mov_eje:
+            if n_visibles >= 2:
+                diferencias = np.linalg.norm(arr_disp - mediana_vec, axis=1)
+                tolerancia = max(MAX_DISPERSION_VECTOR, mag_mediana * 0.50)
+                puntos_coherentes = diferencias <= tolerancia
+                puntos_en_mov = int(np.sum(puntos_coherentes))
+                ratio_consenso = puntos_en_mov / float(len(arr_disp))
+                if ratio_consenso >= PORCENTAJE_CONSENSO and puntos_en_mov >= 1:
+                    es_coherente = True
+                    vector_mov = mediana_vec
+                    movimiento_bruto = mag_mediana
+            else:
+                es_coherente = True
+                vector_mov = mediana_vec
+                movimiento_bruto = mag_mediana
+                puntos_en_mov = 1
+
+    raw_dx = float(vector_mov[0]) if es_coherente else 0.0
+    raw_dy = -float(vector_mov[1]) if es_coherente else 0.0
+
+    return (
+        pts_finales.reshape(-1, 1, 2).astype(np.float32),
+        coords_ancla,
+        patrones,
+        patrones_base,
+        estados_oclusion,
+        movimiento_bruto,
+        raw_dx,
+        raw_dy,
+        puntos_en_mov,
+        es_coherente,
+        n_visibles,
+    )
 
 
 inicializar_carpeta_registro()
 
-cap = cv2.VideoCapture(INDICE_CAMARA)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, ANCHO_CAPTURA)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, ALTO_CAPTURA)
+CAMARA_INDICE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0
+cap = cv2.VideoCapture(CAMARA_INDICE)
 
 ret, prev_frame = cap.read()
 if not ret:
     cap.release()
-    sys.exit(f"No se pudo leer la cámara (índice {INDICE_CAMARA}). "
-             "Revisa que esté conectada y que otra aplicación no la esté usando.")
+    exit()
 
 prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
 H_img, W_img = prev_gray.shape
 
 fps_cam = cap.get(cv2.CAP_PROP_FPS)
+fps_reportado = fps_cam if (fps_cam and 1 < fps_cam <= 120) else 0.0
 if not fps_cam or fps_cam <= 1 or fps_cam > 120:
     fps_cam = 30.0
 
-fps_medido = fps_cam
-t_cuadro_ant = time.time()
-t_ultima_actividad = time.time()
+try:
+    BACKEND_CAMARA = cap.getBackendName()
+except Exception:
+    BACKEND_CAMARA = "?"
+
+INFO_CAMARA = obtener_info_camara(cap, CAMARA_INDICE, BACKEND_CAMARA, W_img, H_img, fps_reportado)
+imprimir_info_camara(INFO_CAMARA)
 
 MAX_PUNTOS_AUTO = 10
 MAX_PUNTOS_MANUAL = 10
 lk_params = dict(
-    winSize=(65, 65),
-    maxLevel=5,
-    criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+    winSize=(35, 35),
+    maxLevel=3,
+    criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 25, 0.02),
 )
 
 p0 = None
-fallos_pts = np.empty((0,), dtype=np.int32)
+coords_ancla = []
+patrones_puntos = []
+patrones_base_puntos = []
+estados_oclusion = []
 modo_manual = True
-deteccion_activa = True
+
+
+def registrar_patrones_puntos(gray, puntos):
+    global coords_ancla, patrones_puntos, patrones_base_puntos, estados_oclusion
+    if puntos is None or len(puntos) == 0:
+        coords_ancla = []
+        patrones_puntos = []
+        patrones_base_puntos = []
+        estados_oclusion = []
+        return
+    pts_2d = puntos.reshape(-1, 2)
+    coords_ancla = [np.round(pt).astype(np.float32) for pt in pts_2d]
+    extraidos = [extraer_patron(gray, pt[0], pt[1]) for pt in pts_2d]
+    patrones_puntos = [p.copy() if p is not None else None for p in extraidos]
+    patrones_base_puntos = [p.copy() if p is not None else None for p in extraidos]
+    estados_oclusion = [0 for _ in pts_2d]
+
 
 CUADROS_MIN_SISMO = 2
-ERROR_MAX_FLUJO = 80.0
-ERROR_MAX_IDA_VUELTA = 12.0
-MAX_CUADROS_PERDIDO = 8
+ERROR_MAX_FLUJO = 25.0
 
 rachas_movimiento = 0
 TIEMPO_RETENCION = 1.5
@@ -497,6 +1150,7 @@ color_retenido = VERDE
 ultimo_pico_t = 0.0
 intensidad_retenida = 0.0
 
+historial_vectores = deque(maxlen=max(10, int(fps_cam * 1.2)))
 buffer_previo = deque(maxlen=int(fps_cam * 2))
 grabando = False
 writer_video = None
@@ -511,18 +1165,26 @@ max_izq_ev = 0.0
 max_der_ev = 0.0
 max_abj_ev = 0.0
 max_arr_ev = 0.0
-origen_ev_x = 0.0
-origen_ev_y = 0.0
-hist_pos = deque(maxlen=CUADROS_MIN_SISMO + 1)
 
 MARGEN_POST_SISMO = 2.0
 gauge_t = 0.0
 mostrar_puntos = True
-NOMBRE_VENTANA = "Monitor Sismico Estable"
+NOMBRE_VENTANA_CAMARA = "Camara - Seguimiento"
+NOMBRE_VENTANA_INTERFAZ = "Interfaz - Monitor Sismico"
+ANCHO_INTERFAZ, ALTO_INTERFAZ = W_UI, H_UI
+BASE_INTERFAZ = construir_base(INFO_CAMARA)
+contador_eventos = obtener_siguiente_num_evento() - 1
+
+trayectoria = deque(maxlen=150)
+historial_intensidad = deque(maxlen=200)
+fps_medido = 0.0
+t_frame_prev = time.time()
+contador_cuadros = 0
+cajas_personas_actuales = []
 
 
 def finalizar_grabacion():
-    global grabando, writer_video
+    global grabando, writer_video, contador_eventos, pos_total_x, pos_total_y
     if not grabando or writer_video is None:
         return
 
@@ -530,8 +1192,8 @@ def finalizar_grabacion():
     writer_video = None
     grabando = False
 
-    hora_fin_ev = time.strftime("%H:%M:%S", time.localtime(ultimo_pico_t))
-    duracion = max(0.1, ultimo_pico_t - t_inicio_ev)
+    hora_fin_ev = time.strftime("%H:%M:%S")
+    duracion = max(0.1, time.time() - t_inicio_ev)
     etiqueta_niv = nombre_nivel_corto(nivel_max_ev)
     pico_total_ref = max(max_der_ev, max_izq_ev, max_arr_ev, max_abj_ev)
 
@@ -556,29 +1218,61 @@ def finalizar_grabacion():
         max_arr_ev,
         nombre_final,
     )
+    contador_eventos += 1
+
+    # Reiniciar automaticamente X y Y al terminar de grabar
+    pos_total_x = 0.0
+    pos_total_y = 0.0
+    trayectoria.clear()
+    historial_vectores.clear()
+
+
+def agregar_punto(gray, x, y):
+    """Agrega un punto nuevo. Los demas conservan su ancla y su patron original."""
+    global p0
+    x, y = float(round(x)), float(round(y))
+    nuevo = np.array([[[x, y]]], dtype=np.float32)
+    pat = extraer_patron(gray, x, y)
+    p0 = nuevo if (p0 is None or len(p0) == 0) else np.vstack((p0, nuevo))
+    coords_ancla.append(np.array([x, y], dtype=np.float32))
+    patrones_puntos.append(pat.copy() if pat is not None else None)
+    patrones_base_puntos.append(pat.copy() if pat is not None else None)
+    estados_oclusion.append(0)
+
+
+def quitar_punto(idx):
+    """Quita un punto y SU ancla/patron/estado (las listas siempre quedan alineadas con p0)."""
+    global p0
+    if p0 is None or not (0 <= idx < len(p0)):
+        return
+    p0 = np.delete(p0, idx, axis=0)
+    for lista in (coords_ancla, patrones_puntos, patrones_base_puntos, estados_oclusion):
+        if idx < len(lista):
+            del lista[idx]
+    if len(p0) == 0:
+        p0 = None
+        coords_ancla.clear()
+        patrones_puntos.clear()
+        patrones_base_puntos.clear()
+        estados_oclusion.clear()
 
 
 def manejar_clic(event, x, y, flags, param):
-    global p0, fallos_pts, modo_manual, mostrar_puntos
+    global p0, modo_manual, mostrar_puntos
 
     if event == cv2.EVENT_LBUTTONDOWN:
+        if punto_en_persona(x, y, cajas_personas_actuales):
+            return
         mostrar_puntos = True
-        nuevo_pt = anclar_mejor_esquina(prev_gray, x, y)
 
         if not modo_manual:
             modo_manual = True
-            p0 = nuevo_pt
-            fallos_pts = np.zeros((1,), dtype=np.int32)
-        else:
-            if p0 is None or len(p0) == 0:
-                p0 = nuevo_pt
-                fallos_pts = np.zeros((1,), dtype=np.int32)
-            elif len(p0) < MAX_PUNTOS_MANUAL:
-                p0 = np.vstack((p0, nuevo_pt))
-                fallos_pts = np.append(fallos_pts, 0)
-            else:
-                p0 = np.vstack((p0[1:], nuevo_pt))
-                fallos_pts = np.append(fallos_pts[1:], 0)
+            p0 = None
+            registrar_patrones_puntos(curr_gray, None)
+
+        if p0 is not None and len(p0) >= MAX_PUNTOS_MANUAL:
+            quitar_punto(0)
+        agregar_punto(curr_gray, x, y)
 
     elif event == cv2.EVENT_RBUTTONDOWN:
         if p0 is not None and len(p0) > 0:
@@ -586,296 +1280,220 @@ def manejar_clic(event, x, y, flags, param):
             distancias = np.linalg.norm(pts_2d - np.array([x, y]), axis=1)
             idx_cercano = int(np.argmin(distancias))
             if distancias[idx_cercano] <= 25.0:
-                p0 = np.delete(p0, idx_cercano, axis=0)
-                fallos_pts = np.delete(fallos_pts, idx_cercano, axis=0)
-                if len(p0) == 0:
-                    p0 = None
+                quitar_punto(idx_cercano)
 
 
-cv2.namedWindow(NOMBRE_VENTANA)
-cv2.setMouseCallback(NOMBRE_VENTANA, manejar_clic)
+cv2.namedWindow(NOMBRE_VENTANA_CAMARA)
+cv2.namedWindow(NOMBRE_VENTANA_INTERFAZ)
+cv2.setMouseCallback(NOMBRE_VENTANA_CAMARA, manejar_clic)
+cv2.moveWindow(NOMBRE_VENTANA_CAMARA, 30, 40)
+cv2.moveWindow(NOMBRE_VENTANA_INTERFAZ, W_img + 60, 40)
 
-try:
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        break
 
-        ahora = time.time()
-        dt_cuadro = ahora - t_cuadro_ant
-        t_cuadro_ant = ahora
-        if dt_cuadro > 0:
-            fps_medido = 0.95 * fps_medido + 0.05 * (1.0 / dt_cuadro)
+    ahora = time.time()
+    dt_frame = ahora - t_frame_prev
+    t_frame_prev = ahora
+    if dt_frame > 0:
+        fps_inst = 1.0 / dt_frame
+        fps_medido = fps_inst if fps_medido == 0.0 else fps_medido * 0.92 + fps_inst * 0.08
+    curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        dx_frame, dy_frame = 0.0, 0.0
-        movimiento_bruto = 0.0
+    contador_cuadros += 1
+    if contador_cuadros % 3 == 1:
+        cajas_personas_actuales = detectar_personas_cajas(curr_gray)
 
-        if not deteccion_activa:
-            if grabando:
-                finalizar_grabacion()
-            pos_total_x = 0.0
-            pos_total_y = 0.0
-            nivel_retenido = 0
-            estado_retenido = "Mantenimiento - DETECCION PAUSADA"
-            color_retenido = CIAN
-            intensidad_retenida = 0.0
-            rachas_movimiento = 0
-            gauge_t += (0.0 - gauge_t) * 0.25
-            hist_pos.clear()
-            buffer_previo.clear()
+    dx_frame, dy_frame = 0.0, 0.0
+    movimiento_bruto = 0.0
+    puntos_en_mov = 0
+    es_coherente = False
+    n_visibles = 0
 
-            if mostrar_puntos and p0 is not None and len(p0) > 0:
-                for pt in p0:
-                    nx, ny = map(int, pt.ravel())
-                    cv2.circle(frame, (nx, ny), 6, GRIS, 1, cv2.LINE_8)
-                    cv2.circle(frame, (nx, ny), 2, BLANCO, -1, cv2.LINE_8)
+    if p0 is not None and len(p0) > 0:
+        (
+            p0, coords_ancla, patrones_puntos, patrones_base_puntos, estados_oclusion,
+            movimiento_bruto, raw_dx, raw_dy, puntos_en_mov, es_coherente, n_visibles
+        ) = seguir_puntos_con_patrones(
+            prev_gray, curr_gray, p0, coords_ancla, patrones_puntos, patrones_base_puntos, estados_oclusion,
+            lk_params, ERROR_MAX_FLUJO, W_img, H_img, UMBRAL_MOVIMIENTO_EJE, cajas_personas_actuales
+        )
+        if abs(raw_dx) >= UMBRAL_MOVIMIENTO_EJE:
+            dx_frame = raw_dx
+        if abs(raw_dy) >= UMBRAL_MOVIMIENTO_EJE:
+            dy_frame = raw_dy
 
-            cant_actual = len(p0) if p0 is not None else 0
-            dibujar_hud(
-                frame, pos_total_x, pos_total_y, estado_retenido, nivel_retenido, color_retenido,
-                gauge_t, ahora, modo_manual=modo_manual, cant_puntos=cant_actual,
-                grabando=False, pico_evento=0.0
-            )
-            cv2.imshow(NOMBRE_VENTANA, frame)
-            prev_gray = curr_gray
+    historial_vectores.append((dx_frame, dy_frame))
 
-            tecla = chr(cv2.waitKey(1) & 0xFF).lower()
-            if tecla == "q":
-                break
-            if tecla == "p":
-                mostrar_puntos = not mostrar_puntos
-            if tecla == "c":
-                modo_manual = False
-                p0 = detectar_puntos_distribuidos(curr_gray, max_puntos=MAX_PUNTOS_AUTO)
-                fallos_pts = np.zeros((len(p0),), dtype=np.int32) if p0 is not None else np.empty((0,), dtype=np.int32)
-            if tecla == "m":
-                deteccion_activa = True
-                t_ultima_actividad = ahora
-                if not modo_manual:
-                    p0 = detectar_puntos_distribuidos(curr_gray, max_puntos=MAX_PUNTOS_AUTO)
-                    fallos_pts = np.zeros((len(p0),), dtype=np.int32) if p0 is not None else np.empty((0,), dtype=np.int32)
-            continue
+    if not modo_manual and movimiento_bruto < 15.0 and (p0 is None or len(p0) < MAX_PUNTOS_AUTO):
+        prev_len = len(p0) if p0 is not None else 0
+        p0 = detectar_puntos_distribuidos(curr_gray, p0, max_puntos=MAX_PUNTOS_AUTO, cajas_personas=cajas_personas_actuales)
+        if p0 is not None and len(p0) > prev_len:
+            for idx_new in range(prev_len, len(p0)):
+                pt_n = p0[idx_new].reshape(2)
+                pat_n = extraer_patron(curr_gray, pt_n[0], pt_n[1])
+                coords_ancla.append(np.round(pt_n).astype(np.float32))
+                patrones_puntos.append(pat_n.copy() if pat_n is not None else None)
+                patrones_base_puntos.append(pat_n.copy() if pat_n is not None else None)
+                estados_oclusion.append(0)
 
-        if p0 is not None and len(p0) > 0:
-            if len(fallos_pts) != len(p0):
-                fallos_pts = np.zeros((len(p0),), dtype=np.int32)
-
-            p1, st, err = cv2.calcOpticalFlowPyrLK(
-                prev_gray, curr_gray, p0, None, **lk_params
-            )
-            if p1 is not None and st is not None:
-                validos = st.ravel() == 1
-                if err is not None:
-                    validos = validos & (err.ravel() < ERROR_MAX_FLUJO)
-
-                p0_vuelta, st_vuelta, _ = cv2.calcOpticalFlowPyrLK(
-                    curr_gray, prev_gray, p1, None, **lk_params
-                )
-                if p0_vuelta is not None and st_vuelta is not None:
-                    err_fb = np.linalg.norm(p0.reshape(-1, 2) - p0_vuelta.reshape(-1, 2), axis=1)
-                    validos = validos & (st_vuelta.ravel() == 1) & (err_fb < ERROR_MAX_IDA_VUELTA)
-
-                cand_pts = np.where(validos[:, None, None], p1, p0)
-                en_pantalla = (
-                    (cand_pts[:, 0, 0] >= 5) & (cand_pts[:, 0, 0] < W_img - 5) &
-                    (cand_pts[:, 0, 1] >= 5) & (cand_pts[:, 0, 1] < H_img - 5)
-                )
-
-                validos_en_pantalla = validos & en_pantalla
-                if np.any(validos_en_pantalla):
-                    desplazamientos = p1[validos_en_pantalla].reshape(-1, 2) - p0[validos_en_pantalla].reshape(-1, 2)
-                    vector_mediano = np.median(desplazamientos, axis=0)
-                    dist_mediana = np.linalg.norm(desplazamientos - vector_mediano, axis=1)
-                    mad = float(np.median(dist_mediana))
-                    limite_outlier = max(14.0, 3.5 * mad)
-                    inliers = dist_mediana <= limite_outlier
-
-                    if np.any(inliers):
-                        vector_consenso = np.median(desplazamientos[inliers], axis=0)
-                    else:
-                        vector_consenso = vector_mediano
-
-                    movimiento_bruto = float(np.linalg.norm(vector_consenso))
-                    raw_dx = -float(vector_consenso[0])
-                    raw_dy = float(vector_consenso[1])
-                    if abs(raw_dx) >= UMBRAL_MOVIMIENTO_EJE:
-                        dx_frame = raw_dx
-                    if abs(raw_dy) >= UMBRAL_MOVIMIENTO_EJE:
-                        dy_frame = raw_dy
-                else:
-                    vector_consenso = np.zeros(2, dtype=np.float32)
-
-                nuevos_p0 = []
-                nuevos_fallos = []
-                for idx in range(len(p0)):
-                    if not en_pantalla[idx]:
-                        continue
-                    if validos[idx]:
-                        nuevos_p0.append(p1[idx])
-                        nuevos_fallos.append(0)
-                    else:
-                        f_actual = fallos_pts[idx] + 1
-                        if f_actual <= MAX_CUADROS_PERDIDO:
-                            pt_pred = p0[idx].copy()
-                            pt_pred[0, 0] += vector_consenso[0]
-                            pt_pred[0, 1] += vector_consenso[1]
-                            if 5 <= pt_pred[0, 0] < W_img - 5 and 5 <= pt_pred[0, 1] < H_img - 5:
-                                nuevos_p0.append(pt_pred)
-                                nuevos_fallos.append(f_actual)
-
-                if len(nuevos_p0) > 0:
-                    p0 = np.array(nuevos_p0, dtype=np.float32).reshape(-1, 1, 2)
-                    fallos_pts = np.array(nuevos_fallos, dtype=np.int32)
-                else:
-                    p0 = None
-                    fallos_pts = np.empty((0,), dtype=np.int32)
+    if mostrar_puntos and p0 is not None and len(p0) > 0:
+        for idx_pt, pt in enumerate(p0):
+            nx, ny = map(int, pt.ravel())
+            tapado = idx_pt < len(estados_oclusion) and estados_oclusion[idx_pt] > 0
+            if tapado:
+                # Punto tapado: congelado donde estaba, no participa en la deteccion
+                cv2.circle(frame, (nx, ny), 9, AMARILLO, 1, AA)
+                cv2.line(frame, (nx - 5, ny - 5), (nx + 5, ny + 5), AMARILLO, 1, AA)
+                cv2.line(frame, (nx - 5, ny + 5), (nx + 5, ny - 5), AMARILLO, 1, AA)
+            elif modo_manual:
+                cv2.circle(frame, (nx, ny), 6, CIAN, 1, cv2.LINE_8)
+                cv2.circle(frame, (nx, ny), 2, BLANCO, -1, cv2.LINE_8)
             else:
-                p0 = None
-                fallos_pts = np.empty((0,), dtype=np.int32)
+                cv2.circle(frame, (nx, ny), 3, (230, 230, 230), -1, cv2.LINE_8)
 
-        if not modo_manual and movimiento_bruto < 15.0 and (p0 is None or len(p0) < MAX_PUNTOS_AUTO):
-            p0 = detectar_puntos_distribuidos(curr_gray, p0, max_puntos=MAX_PUNTOS_AUTO)
-            fallos_pts = np.zeros((len(p0),), dtype=np.int32) if p0 is not None else np.empty((0,), dtype=np.int32)
+    cant_actual = len(p0) if p0 is not None else 0
+    magnitud_mov = movimiento_bruto
+    oscilaciones = contar_oscilaciones(historial_vectores, UMBRAL_MOVIMIENTO_EJE)
 
-        if mostrar_puntos and p0 is not None and len(p0) > 0:
-            for pt in p0:
-                nx, ny = map(int, pt.ravel())
-                if modo_manual:
-                    cv2.circle(frame, (nx, ny), 6, CIAN, 1, cv2.LINE_8)
-                    cv2.circle(frame, (nx, ny), 2, BLANCO, -1, cv2.LINE_8)
-                else:
-                    cv2.circle(frame, (nx, ny), 3, (230, 230, 230), -1, cv2.LINE_8)
+    movimiento_sismico_valido = decidir_sismo(
+        es_coherente, magnitud_mov, puntos_en_mov, n_visibles, cant_actual, oscilaciones, nivel_retenido > 0
+    )
 
-        cant_actual = len(p0) if p0 is not None else 0
-        magnitud_mov = math.hypot(dx_frame, dy_frame)
+    if movimiento_sismico_valido:
+        rachas_movimiento += 1
+    else:
+        rachas_movimiento = 0
 
-        if magnitud_mov >= UMBRAL_VIENTO:
-            rachas_movimiento += 1
-        else:
-            rachas_movimiento = 0
+    intensidad_actual = magnitud_mov if rachas_movimiento >= CUADROS_MIN_SISMO else 0.0
 
-        intensidad_actual = magnitud_mov if rachas_movimiento >= CUADROS_MIN_SISMO else 0.0
+    if cant_actual == 0 and modo_manual:
+        nivel_retenido = 0
+        estado_retenido = "Sin Puntos - EN ESPERA"
+        color_retenido = GRIS
+        intensidad_retenida = 0.0
+        rachas_movimiento = 0
+    else:
+        if movimiento_sismico_valido:
+            pos_total_x += dx_frame
+            pos_total_y += dy_frame
 
-        if cant_actual == 0 and modo_manual:
-            nivel_retenido = 0
-            estado_retenido = "Sin Puntos - EN ESPERA"
-            color_retenido = GRIS
-            intensidad_retenida = 0.0
-            rachas_movimiento = 0
-        else:
-            if magnitud_mov >= UMBRAL_MOVIMIENTO_EJE:
-                pos_total_x += dx_frame
-                pos_total_y += dy_frame
-                t_ultima_actividad = ahora
-            elif not grabando and nivel_retenido == 0 and (pos_total_x != 0.0 or pos_total_y != 0.0):
-                if (ahora - t_ultima_actividad) >= TIEMPO_AUTO_RESET:
-                    pos_total_x = 0.0
-                    pos_total_y = 0.0
-                    hist_pos.clear()
+        fps_ref = fps_medido if fps_medido > 5.0 else fps_cam
+        estado_actual, color_actual, nivel_actual = evaluar_nivel(intensidad_actual, W_img, fps_ref)
 
-            estado_actual, color_actual, nivel_actual = evaluar_nivel(intensidad_actual)
-
-            if nivel_actual >= nivel_retenido and nivel_actual > 0:
+        if nivel_actual >= nivel_retenido and nivel_actual > 0:
+            nivel_retenido = nivel_actual
+            estado_retenido = estado_actual
+            color_retenido = color_actual
+            intensidad_retenida = max(intensidad_retenida, intensidad_actual)
+            ultimo_pico_t = ahora
+        elif nivel_retenido > 0:
+            if intensidad_actual >= intensidad_retenida * 0.6:
+                intensidad_retenida = intensidad_actual
+            if (ahora - ultimo_pico_t) > TIEMPO_RETENCION:
                 nivel_retenido = nivel_actual
                 estado_retenido = estado_actual
                 color_retenido = color_actual
-                intensidad_retenida = max(intensidad_retenida, intensidad_actual)
-                ultimo_pico_t = ahora
-            elif nivel_retenido > 0:
-                if intensidad_actual >= intensidad_retenida * 0.6:
-                    intensidad_retenida = intensidad_actual
-                if (ahora - ultimo_pico_t) > TIEMPO_RETENCION:
-                    nivel_retenido = nivel_actual
-                    estado_retenido = estado_actual
-                    color_retenido = color_actual
-                    intensidad_retenida = intensidad_actual
-                    if nivel_actual > 0:
-                        ultimo_pico_t = ahora
-            elif nivel_retenido == 0:
-                estado_retenido = estado_actual
-                color_retenido = color_actual
                 intensidad_retenida = intensidad_actual
+                if nivel_actual > 0:
+                    ultimo_pico_t = ahora
+        elif nivel_retenido == 0:
+            estado_retenido = estado_actual
+            color_retenido = color_actual
+            intensidad_retenida = intensidad_actual
 
-        if nivel_retenido > 0:
-            intensidad_barra = max(intensidad_actual, intensidad_retenida * 0.75)
+    if nivel_retenido > 0:
+        intensidad_barra = max(intensidad_actual, intensidad_retenida * 0.75)
+    else:
+        intensidad_barra = intensidad_actual
+
+    objetivo_gauge = pos_gauge(intensidad_barra)
+    velocidad_gauge = 0.55 if objetivo_gauge > gauge_t else 0.18
+    gauge_t += (objetivo_gauge - gauge_t) * velocidad_gauge
+
+    trayectoria.append((pos_total_x, pos_total_y))
+    historial_intensidad.append(intensidad_barra)
+
+    panel_interfaz = BASE_INTERFAZ.copy()
+    dibujar_interfaz(
+        panel_interfaz, trayectoria, historial_intensidad, estado_retenido, nivel_retenido, color_retenido,
+        gauge_t, ahora, pos_total_x, pos_total_y, intensidad_barra, fps_medido, INFO_CAMARA,
+        modo_manual, cant_actual, grabando, (ahora - t_inicio_ev) if grabando else 0.0,
+        (max_izq_ev, max_der_ev, max_abj_ev, max_arr_ev), contador_eventos
+    )
+
+    if nivel_retenido > 0:
+        t_ultimo_mov_ev = ahora
+        if not grabando:
+            grabando = True
+            fecha_inicio_ev = time.strftime("%Y-%m-%d")
+            hora_inicio_ev = time.strftime("%H:%M:%S")
+            t_inicio_ev = ahora
+            nivel_max_ev = nivel_retenido
+
+            max_izq_ev = abs(min(0.0, pos_total_x))
+            max_der_ev = max(0.0, pos_total_x)
+            max_abj_ev = abs(min(0.0, pos_total_y))
+            max_arr_ev = max(0.0, pos_total_y)
+
+            ruta_temp_video = os.path.join(CARPETA_GRABACIONES, f"grabando_{int(ahora)}.mp4")
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer_video = cv2.VideoWriter(ruta_temp_video, fourcc, fps_cam, (W_img, H_img))
+
+            for f_prev in buffer_previo:
+                writer_video.write(f_prev)
+            buffer_previo.clear()
         else:
-            intensidad_barra = intensidad_actual
-
-        objetivo_gauge = pos_gauge(intensidad_barra)
-        velocidad_gauge = 0.55 if objetivo_gauge > gauge_t else 0.18
-        gauge_t += (objetivo_gauge - gauge_t) * velocidad_gauge
-
-        pico_actual_ref = max(max_izq_ev, max_der_ev, max_arr_ev, max_abj_ev)
-        dibujar_hud(
-            frame, pos_total_x, pos_total_y, estado_retenido, nivel_retenido, color_retenido,
-            gauge_t, ahora, modo_manual=modo_manual, cant_puntos=cant_actual,
-            grabando=grabando, pico_evento=pico_actual_ref
-        )
-
-        hist_pos.append((pos_total_x, pos_total_y))
-
-        if nivel_retenido > 0:
-            t_ultimo_mov_ev = ahora
-            if not grabando:
-                grabando = True
-                fecha_inicio_ev = time.strftime("%Y-%m-%d")
-                hora_inicio_ev = time.strftime("%H:%M:%S")
-                t_inicio_ev = ahora
+            if nivel_retenido > nivel_max_ev:
                 nivel_max_ev = nivel_retenido
 
-                origen_ev_x, origen_ev_y = hist_pos[0]
-                max_izq_ev = max_der_ev = max_abj_ev = max_arr_ev = 0.0
+            if pos_total_x < 0 and abs(pos_total_x) > max_izq_ev:
+                max_izq_ev = abs(pos_total_x)
+            if pos_total_x > 0 and pos_total_x > max_der_ev:
+                max_der_ev = pos_total_x
+            if pos_total_y < 0 and abs(pos_total_y) > max_abj_ev:
+                max_abj_ev = abs(pos_total_y)
+            if pos_total_y > 0 and pos_total_y > max_arr_ev:
+                max_arr_ev = pos_total_y
 
-                ruta_temp_video = os.path.join(CARPETA_GRABACIONES, f"grabando_{int(ahora)}.mp4")
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                fps_video = min(120.0, max(5.0, fps_medido))
-                writer_video = cv2.VideoWriter(ruta_temp_video, fourcc, fps_video, (W_img, H_img))
-
-                for f_prev in buffer_previo:
-                    writer_video.write(f_prev)
-                buffer_previo.clear()
-            else:
-                if nivel_retenido > nivel_max_ev:
-                    nivel_max_ev = nivel_retenido
-
-            rel_x = pos_total_x - origen_ev_x
-            rel_y = pos_total_y - origen_ev_y
-            max_izq_ev = max(max_izq_ev, -rel_x)
-            max_der_ev = max(max_der_ev, rel_x)
-            max_abj_ev = max(max_abj_ev, -rel_y)
-            max_arr_ev = max(max_arr_ev, rel_y)
-
+        if writer_video is not None:
+            writer_video.write(frame)
+    else:
+        if grabando:
             if writer_video is not None:
                 writer_video.write(frame)
+            if (ahora - t_ultimo_mov_ev) >= MARGEN_POST_SISMO:
+                finalizar_grabacion()
         else:
-            if grabando:
-                if writer_video is not None:
-                    writer_video.write(frame)
-                if (ahora - t_ultimo_mov_ev) >= MARGEN_POST_SISMO:
-                    finalizar_grabacion()
-            else:
-                buffer_previo.append(frame.copy())
+            buffer_previo.append(frame.copy())
 
-        cv2.imshow(NOMBRE_VENTANA, frame)
+    if nivel_retenido > 0:
+        cv2.rectangle(frame, (0, 0), (W_img - 1, H_img - 1), color_retenido, 6)
 
-        prev_gray = curr_gray
+    cv2.imshow(NOMBRE_VENTANA_CAMARA, frame)
+    cv2.imshow(NOMBRE_VENTANA_INTERFAZ, panel_interfaz)
 
-        tecla = chr(cv2.waitKey(1) & 0xFF).lower()
-        if tecla == "q":
-            break
-        if tecla == "p":
-            mostrar_puntos = not mostrar_puntos
-        if tecla == "c":
-            modo_manual = False
-            p0 = detectar_puntos_distribuidos(curr_gray, max_puntos=MAX_PUNTOS_AUTO)
-            fallos_pts = np.zeros((len(p0),), dtype=np.int32) if p0 is not None else np.empty((0,), dtype=np.int32)
-        if tecla == "m":
-            deteccion_activa = False
-except KeyboardInterrupt:
-    pass
-finally:
-    if grabando:
-        finalizar_grabacion()
-    cap.release()
-    cv2.destroyAllWindows()
+    prev_gray = curr_gray.copy()
+
+    tecla = cv2.waitKey(1) & 0xFF
+    if tecla == ord("q"):
+        break
+    if tecla == ord("p"):
+        mostrar_puntos = not mostrar_puntos
+    if tecla == ord("c"):
+        modo_manual = False
+        p0 = detectar_puntos_distribuidos(curr_gray, max_puntos=MAX_PUNTOS_AUTO, cajas_personas=cajas_personas_actuales)
+        registrar_patrones_puntos(curr_gray, p0)
+    if tecla == ord("r"):
+        pos_total_x = 0.0
+        pos_total_y = 0.0
+        trayectoria.clear()
+        historial_vectores.clear()
+
+if grabando:
+    finalizar_grabacion()
+
+cap.release()
+cv2.destroyAllWindows()
