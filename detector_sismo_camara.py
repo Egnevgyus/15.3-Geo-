@@ -40,8 +40,19 @@ MIN_FRACCION_VISIBLE = 0.5      # Fraccion minima de puntos NO tapados para pode
 # Parametros de oclusion (persona / mano / objeto que tapa un punto)
 ERROR_FB_MAX = 2.0              # Error (px) maximo de flujo ida-y-vuelta; si es mayor el punto esta tapado
 UMBRAL_RECUPERACION = 0.60      # Parecido minimo con el patron ORIGINAL para reenganchar un punto tapado
-CUADROS_RECUPERACION = 4        # Cuadros seguidos viendo el patron original antes de reenganchar
+CUADROS_RECUPERACION = 8        # Cuadros seguidos viendo el patron original antes de reenganchar
 UMBRAL_ACTUALIZAR_PATRON = 0.75 # Solo se aprende el patron nuevo si aun se parece mucho al original
+# Barra de intensidad: sigue la ENVOLVENTE del movimiento (no el valor de un solo cuadro)
+VENTANA_ENVOLVENTE_S = 0.5      # Ventana (s) para medir la intensidad sostenida del sismo
+PERCENTIL_ENVOLVENTE = 80       # Ignora picos de un solo cuadro y huecos de un cuadro
+TAU_SUBIDA_BARRA = 0.08         # s: la barra sube rapido...
+TAU_BAJADA_BARRA = 0.25         # s: ...y baja suave
+TAU_BAJADA_NORMAL = 0.10        # s: baja rapido cuando el estado ya volvio a Normal
+
+MARGEN_CENTRO_X = 0.20          # Los puntos automaticos (tecla C) solo se ubican en el centro de la imagen:
+MARGEN_CENTRO_Y = 0.20          # se descarta este % de cada borde (0.20 = usa el 60% central en cada eje)
+UMBRAL_COLOR = 45.0             # Distancia maxima (BGR) entre el color medio del patron y el de la imagen (siguiendo)
+UMBRAL_COLOR_RECUPERACION = 32.0  # Mas estricto para REENGANCHAR un punto perdido (evita pegarse a una mano o la pared)
 
 CARPETA_GRABACIONES = "grabaciones_sismos"
 ARCHIVO_REGISTRO_CSV = os.path.join(CARPETA_GRABACIONES, "registro_sismos.csv")
@@ -121,6 +132,22 @@ def barra(img, x, y, w, h, color):
     cv2.circle(img, (x + w - r - 1, y + r), r, color, -1, AA)
 
 
+_U_FUERTE = UMBRAL_FUERTE_PX
+_U_TERR = UMBRAL_TERREMOTO_PX
+
+
+def umbrales_efectivos(ancho_img, fps):
+    """Umbrales (px/cuadro) de 'fuerte' y 'terremoto' que de verdad usa la clasificacion segun resolucion y fps."""
+    k = float(max(1, ancho_img)) / (max(1.0, float(fps)) * 100.0)
+    return min(UMBRAL_FUERTE_PX, 8.0 * k), min(UMBRAL_TERREMOTO_PX, 22.0 * k)
+
+
+def actualizar_umbrales_gauge(ancho_img, fps):
+    """Alinea los segmentos de la barra con los niveles reales (antes la barra podia mostrar 'naranja' con TERREMOTO)."""
+    global _U_FUERTE, _U_TERR
+    _U_FUERTE, _U_TERR = umbrales_efectivos(ancho_img, fps)
+
+
 def pos_gauge(v):
     """0-1: sin movimiento | 1-2: leve | 2-3: fuerte | 3-4: terremoto."""
     u = UMBRAL_MOVIMIENTO_EJE
@@ -128,11 +155,18 @@ def pos_gauge(v):
         return 0.0
     if v < u:
         return v / u
-    if v < UMBRAL_FUERTE_PX:
-        return 1.0 + math.sqrt((v - u) / max(0.01, UMBRAL_FUERTE_PX - u))
-    if v < UMBRAL_TERREMOTO_PX:
-        return 2.0 + (v - UMBRAL_FUERTE_PX) / max(0.01, UMBRAL_TERREMOTO_PX - UMBRAL_FUERTE_PX)
-    return min(4.0, 3.0 + (v - UMBRAL_TERREMOTO_PX) / 9.0)
+    if v < _U_FUERTE:
+        return 1.0 + math.sqrt((v - u) / max(0.01, _U_FUERTE - u))
+    if v < _U_TERR:
+        return 2.0 + (v - _U_FUERTE) / max(0.01, _U_TERR - _U_FUERTE)
+    return min(4.0, 3.0 + (v - _U_TERR) / 9.0)
+
+
+def envolvente_intensidad(ventana):
+    """Intensidad sostenida del movimiento: percentil de los ultimos cuadros (robusto a picos y huecos)."""
+    if len(ventana) == 0:
+        return 0.0
+    return float(np.percentile(np.fromiter(ventana, dtype=float), PERCENTIL_ENVOLVENTE))
 
 
 @lru_cache(maxsize=4)
@@ -434,7 +468,7 @@ def construir_base(info):
         texto(img, ("ESTABLE", "LEVE", "FUERTE", "TERREMOTO")[i], (sx + SEG_W // 2, GAUGE_Y + GAUGE_H + 19),
               0.33, mezclar(GRIS_TENUE, col, 0.45), 1, espaciado=1, ancla="centro")
     texto(img, "0", (GAUGE_X, GAUGE_Y - 8), 0.34, GRIS_TENUE, 1)
-    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{UMBRAL_FUERTE_PX:g}", f"{UMBRAL_TERREMOTO_PX:g}"), start=1):
+    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{_U_FUERTE:.1f}", f"{_U_TERR:.1f}"), start=1):
         texto(img, etiqueta, (GAUGE_X + i * (SEG_W + HUECO) - HUECO // 2, GAUGE_Y - 8), 0.34, GRIS_TENUE, 1,
               ancla="centro")
 
@@ -498,7 +532,7 @@ def construir_base(info):
         y_top, y_bot = int(by0 + bh - (i + 1) * seg), int(by0 + bh - i * seg)
         cv2.rectangle(img, (bx0, y_top), (bx0 + bw, y_bot), mezclar(CARD, col, 0.13), -1)
         cv2.line(img, (bx0, y_top), (bx0 + bw, y_top), mezclar(CARD, col, 0.38), 1, AA)
-    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{UMBRAL_FUERTE_PX:g}", f"{UMBRAL_TERREMOTO_PX:g}"), start=1):
+    for i, etiqueta in enumerate((f"{UMBRAL_MOVIMIENTO_EJE:g}", f"{_U_FUERTE:.1f}", f"{_U_TERR:.1f}"), start=1):
         texto(img, etiqueta, (bx0 + bw - 6, int(by0 + bh - i * seg) - 5), 0.33, GRIS, 1, ancla="der")
 
     texto(img, "EN LA CAMARA:  CLIC IZQ = PUNTO SOBRE OBJETO    CLIC DER = QUITAR    |    TECLAS:  C AUTO    P PUNTOS    R RESET    Q SALIR",
@@ -677,8 +711,10 @@ def punto_en_persona(x, y, cajas_personas):
 def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10, cajas_personas=None):
     H, W = gray.shape
     filas, cols = 2, 5
-    celda_h, celda_w = H // filas, W // cols
-    margen_borde = 20
+    # Solo se usa la zona CENTRAL: un punto cerca del borde se sale de la imagen con cualquier movimiento
+    zx1, zx2 = int(W * MARGEN_CENTRO_X), int(W * (1.0 - MARGEN_CENTRO_X))
+    zy1, zy2 = int(H * MARGEN_CENTRO_Y), int(H * (1.0 - MARGEN_CENTRO_Y))
+    celda_h, celda_w = (zy2 - zy1) // filas, (zx2 - zx1) // cols
     cajas_personas = cajas_personas or []
 
     existentes_2d = (
@@ -693,10 +729,10 @@ def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10, ca
             if len(existentes_2d) + len(nuevos_pts) >= max_puntos:
                 break
 
-            y1 = max(margen_borde, r * celda_h)
-            y2 = min(H - margen_borde, (r + 1) * celda_h)
-            x1 = max(margen_borde, c * celda_w)
-            x2 = min(W - margen_borde, (c + 1) * celda_w)
+            y1 = zy1 + r * celda_h
+            y2 = zy1 + (r + 1) * celda_h
+            x1 = zx1 + c * celda_w
+            x2 = zx1 + (c + 1) * celda_w
 
             if len(existentes_2d) > 0:
                 en_celda = (
@@ -724,7 +760,8 @@ def detectar_puntos_distribuidos(gray, puntos_existentes=None, max_puntos=10, ca
             if len(nuevos_pts) > 0
             else existentes_2d
         )
-        mascara_global = np.ones_like(gray) * 255
+        mascara_global = np.zeros_like(gray)
+        mascara_global[zy1:zy2, zx1:zx2] = 255
         for (px1, py1, px2, py2) in cajas_personas:
             cv2.rectangle(mascara_global, (px1, py1), (px2, py2), 0, -1)
 
@@ -787,11 +824,11 @@ def evaluar_nivel(mag, ancho_img=640, fps=30.0):
     if mag <= 0.0:
         return "Normal", VERDE, 0
 
-    vel_relativa = (mag / float(max(1, ancho_img))) * fps * 100.0
+    u_fuerte, u_terr = umbrales_efectivos(ancho_img, fps)
 
-    if mag >= UMBRAL_TERREMOTO_PX or vel_relativa >= 22.0:
+    if mag >= u_terr:
         return "TERREMOTO - ALERTA ROJA", ROJO, 3
-    if mag >= UMBRAL_FUERTE_PX or vel_relativa >= 8.0:
+    if mag >= u_fuerte:
         return "Sismo Fuerte - ALERTA NARANJA", NARANJA, 2
     return "Sismo Leve - ALERTA AMARILLA", AMARILLO, 1
 
@@ -873,23 +910,38 @@ def guardar_evento_csv(fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_i
         ]))
 
 
-def extraer_patron(gray, x, y, radio=14):
-    """Guarda un parche (patron visual) alrededor de (x, y) en escala de grises."""
-    h, w = gray.shape
+def _a_gris(img):
+    return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def _color_distinto(parche, patron, umbral=None):
+    """
+    True si el color medio del parche es muy distinto al del patron guardado (solo con imagen a color).
+    Solo con gris, un borde pared/mesa puede parecerse mucho a la cabeza del objeto; el color no se confunde.
+    """
+    if parche.ndim != 3 or patron.ndim != 3:
+        return False
+    d = np.linalg.norm(parche.reshape(-1, 3).mean(axis=0) - patron.reshape(-1, 3).mean(axis=0))
+    return bool(d > (UMBRAL_COLOR if umbral is None else umbral))
+
+
+def extraer_patron(img, x, y, radio=14):
+    """Guarda un parche (patron visual, a color) alrededor de (x, y)."""
+    h, w = img.shape[:2]
     cx, cy = int(round(x)), int(round(y))
     x1, x2 = max(0, cx - radio), min(w, cx + radio + 1)
     y1, y2 = max(0, cy - radio), min(h, cy + radio + 1)
     if (x2 - x1) < 9 or (y2 - y1) < 9:
         return None
-    return gray[y1:y2, x1:x2].copy()
+    return img[y1:y2, x1:x2].copy()
 
 
-def similitud_en_posicion(gray, patron, x, y):
-    """Calcula que tan parecido es el patron guardado al entorno en (x, y) [0.0 a 1.0]."""
+def similitud_en_posicion(img, patron, x, y, umbral_color=None):
+    """Que tan parecido es el patron guardado al entorno en (x, y) [0.0 a 1.0]. Forma Y color deben coincidir."""
     if patron is None:
         return 0.0
-    ph, pw = patron.shape
-    h, w = gray.shape
+    ph, pw = patron.shape[:2]
+    h, w = img.shape[:2]
     cx, cy = int(round(x)), int(round(y))
     x1 = cx - pw // 2
     y1 = cy - ph // 2
@@ -897,17 +949,19 @@ def similitud_en_posicion(gray, patron, x, y):
     y2 = y1 + ph
     if x1 < 0 or y1 < 0 or x2 > w or y2 > h:
         return 0.0
-    parche = gray[y1:y2, x1:x2]
-    res = cv2.matchTemplate(parche, patron, cv2.TM_CCOEFF_NORMED)
-    return float(max(0.0, min(1.0, res[0, 0])))
+    parche = img[y1:y2, x1:x2]
+    if _color_distinto(parche, patron, umbral_color):
+        return 0.0
+    res = cv2.matchTemplate(_a_gris(parche), _a_gris(patron), cv2.TM_CCOEFF_NORMED)
+    return float(max(0.0, min(1.0, float(np.nan_to_num(res[0, 0])))))
 
 
-def buscar_patron_cerca(gray, patron, x_ref, y_ref, ventana_busqueda=28):
+def buscar_patron_cerca(img, patron, x_ref, y_ref, ventana_busqueda=28, umbral_color=None):
     """Busca el patron guardado en un radio alrededor de (x_ref, y_ref)."""
     if patron is None:
         return x_ref, y_ref, 0.0
-    ph, pw = patron.shape
-    h, w = gray.shape
+    ph, pw = patron.shape[:2]
+    h, w = img.shape[:2]
     cx, cy = int(round(x_ref)), int(round(y_ref))
 
     bx1 = max(0, cx - pw // 2 - ventana_busqueda)
@@ -915,12 +969,16 @@ def buscar_patron_cerca(gray, patron, x_ref, y_ref, ventana_busqueda=28):
     bx2 = min(w, cx + pw // 2 + ventana_busqueda + 1)
     by2 = min(h, cy + ph // 2 + ventana_busqueda + 1)
 
-    roi = gray[by1:by2, bx1:bx2]
+    roi = img[by1:by2, bx1:bx2]
     if roi.shape[0] < ph or roi.shape[1] < pw:
-        return x_ref, y_ref, similitud_en_posicion(gray, patron, x_ref, y_ref)
+        return x_ref, y_ref, similitud_en_posicion(img, patron, x_ref, y_ref, umbral_color)
 
-    res = cv2.matchTemplate(roi, patron, cv2.TM_CCOEFF_NORMED)
+    res = cv2.matchTemplate(_a_gris(roi), _a_gris(patron), cv2.TM_CCOEFF_NORMED)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    max_val = float(np.nan_to_num(max_val))
+    # Veto de color en la mejor posicion encontrada
+    if _color_distinto(roi[max_loc[1]:max_loc[1] + ph, max_loc[0]:max_loc[0] + pw], patron, umbral_color):
+        max_val = 0.0
     px = float(bx1 + max_loc[0] + pw // 2)
     py = float(by1 + max_loc[1] + ph // 2)
     return px, py, float(max(0.0, min(1.0, max_val)))
@@ -928,7 +986,7 @@ def buscar_patron_cerca(gray, patron, x_ref, y_ref, ventana_busqueda=28):
 
 def seguir_puntos_con_patrones(
     prev_gray, curr_gray, p0, coords_ancla, patrones, patrones_base, estados_oclusion,
-    lk_params, error_max, w_img, h_img, umbral_mov_eje, cajas_personas=None
+    lk_params, error_max, w_img, h_img, umbral_mov_eje, cajas_personas=None, curr_bgr=None
 ):
     """
     Sigue los puntos y decide cuales estan REALMENTE viendo su objeto.
@@ -939,12 +997,13 @@ def seguir_puntos_con_patrones(
                                 debe ver su patron ORIGINAL CUADROS_RECUPERACION cuadros seguidos.
     """
     cajas_personas = cajas_personas or []
+    img_t = curr_bgr if curr_bgr is not None else curr_gray   # imagen para comparar patrones (color)
     pts_prev = p0.reshape(-1, 2)
     n = len(pts_prev)
 
     while len(coords_ancla) < n:
         idx = len(coords_ancla)
-        pat_ini = extraer_patron(prev_gray, pts_prev[idx, 0], pts_prev[idx, 1])
+        pat_ini = extraer_patron(img_t, pts_prev[idx, 0], pts_prev[idx, 1])
         coords_ancla.append(np.round(pts_prev[idx]).astype(np.float32))
         patrones.append(pat_ini.copy() if pat_ini is not None else None)
         patrones_base.append(pat_ini.copy() if pat_ini is not None else None)
@@ -984,7 +1043,8 @@ def seguir_puntos_con_patrones(
 
         # ---- Punto TAPADO: se queda quieto en su ancla hasta ver de nuevo su objeto ----
         if estados_oclusion[i] > 0:
-            px, py, sim = buscar_patron_cerca(curr_gray, patron_ref, ancla[0], ancla[1], ventana_busqueda=30)
+            px, py, sim = buscar_patron_cerca(img_t, patron_ref, ancla[0], ancla[1], ventana_busqueda=30,
+                                         umbral_color=UMBRAL_COLOR_RECUPERACION)
             if sim >= UMBRAL_RECUPERACION and not punto_en_persona(px, py, cajas_personas):
                 estados_oclusion[i] -= 1
                 if estados_oclusion[i] <= 0:
@@ -1010,8 +1070,8 @@ def seguir_puntos_con_patrones(
             pts_finales[i] = ancla.copy()
             continue
 
-        px_b, py_b, sim_act = buscar_patron_cerca(curr_gray, patron, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
-        _, _, sim_ref = buscar_patron_cerca(curr_gray, patron_ref, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
+        px_b, py_b, sim_act = buscar_patron_cerca(img_t, patron, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
+        _, _, sim_ref = buscar_patron_cerca(img_t, patron_ref, pts_lk[i, 0], pts_lk[i, 1], ventana_busqueda=18)
         sim_b = max(sim_act, sim_ref)
 
         if punto_en_persona(px_b, py_b, cajas_personas) or sim_b < UMBRAL_SIMILITUD_PATRON:
@@ -1031,7 +1091,7 @@ def seguir_puntos_con_patrones(
             coords_ancla[i] = cand.copy()
             # Solo se actualiza el patron si todavia se parece al ORIGINAL (asi nunca "aprende" a una persona)
             if sim_ref >= UMBRAL_ACTUALIZAR_PATRON:
-                nuevo_pat = extraer_patron(curr_gray, cand[0], cand[1])
+                nuevo_pat = extraer_patron(img_t, cand[0], cand[1])
                 if nuevo_pat is not None:
                     patrones[i] = nuevo_pat
             desplazamientos_activos.append(disp)
@@ -1151,6 +1211,7 @@ ultimo_pico_t = 0.0
 intensidad_retenida = 0.0
 
 historial_vectores = deque(maxlen=max(10, int(fps_cam * 1.2)))
+ventana_mov = deque(maxlen=max(6, int(fps_cam * VENTANA_ENVOLVENTE_S)))
 buffer_previo = deque(maxlen=int(fps_cam * 2))
 grabando = False
 writer_video = None
@@ -1168,11 +1229,15 @@ max_arr_ev = 0.0
 
 MARGEN_POST_SISMO = 2.0
 gauge_t = 0.0
+intensidad_suave = 0.0
 mostrar_puntos = True
 NOMBRE_VENTANA_CAMARA = "Camara - Seguimiento"
 NOMBRE_VENTANA_INTERFAZ = "Interfaz - Monitor Sismico"
 ANCHO_INTERFAZ, ALTO_INTERFAZ = W_UI, H_UI
+actualizar_umbrales_gauge(W_img, fps_cam)
 BASE_INTERFAZ = construir_base(INFO_CAMARA)
+umbral_lbl_dibujado = (round(_U_FUERTE * 2) / 2, round(_U_TERR * 2) / 2)
+t_ultima_base = 0.0
 contador_eventos = obtener_siguiente_num_evento() - 1
 
 trayectoria = deque(maxlen=150)
@@ -1181,6 +1246,7 @@ fps_medido = 0.0
 t_frame_prev = time.time()
 contador_cuadros = 0
 cajas_personas_actuales = []
+curr_bgr = prev_frame.copy()
 
 
 def finalizar_grabacion():
@@ -1268,11 +1334,11 @@ def manejar_clic(event, x, y, flags, param):
         if not modo_manual:
             modo_manual = True
             p0 = None
-            registrar_patrones_puntos(curr_gray, None)
+            registrar_patrones_puntos(curr_bgr, None)
 
         if p0 is not None and len(p0) >= MAX_PUNTOS_MANUAL:
             quitar_punto(0)
-        agregar_punto(curr_gray, x, y)
+        agregar_punto(curr_bgr, x, y)
 
     elif event == cv2.EVENT_RBUTTONDOWN:
         if p0 is not None and len(p0) > 0:
@@ -1301,6 +1367,7 @@ while cap.isOpened():
         fps_inst = 1.0 / dt_frame
         fps_medido = fps_inst if fps_medido == 0.0 else fps_medido * 0.92 + fps_inst * 0.08
     curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    curr_bgr = frame.copy()   # copia LIMPIA (sin puntos dibujados) para memorizar/comparar patrones a color
 
     contador_cuadros += 1
     if contador_cuadros % 3 == 1:
@@ -1318,7 +1385,8 @@ while cap.isOpened():
             movimiento_bruto, raw_dx, raw_dy, puntos_en_mov, es_coherente, n_visibles
         ) = seguir_puntos_con_patrones(
             prev_gray, curr_gray, p0, coords_ancla, patrones_puntos, patrones_base_puntos, estados_oclusion,
-            lk_params, ERROR_MAX_FLUJO, W_img, H_img, UMBRAL_MOVIMIENTO_EJE, cajas_personas_actuales
+            lk_params, ERROR_MAX_FLUJO, W_img, H_img, UMBRAL_MOVIMIENTO_EJE, cajas_personas_actuales,
+            curr_bgr=curr_bgr
         )
         if abs(raw_dx) >= UMBRAL_MOVIMIENTO_EJE:
             dx_frame = raw_dx
@@ -1333,7 +1401,7 @@ while cap.isOpened():
         if p0 is not None and len(p0) > prev_len:
             for idx_new in range(prev_len, len(p0)):
                 pt_n = p0[idx_new].reshape(2)
-                pat_n = extraer_patron(curr_gray, pt_n[0], pt_n[1])
+                pat_n = extraer_patron(curr_bgr, pt_n[0], pt_n[1])
                 coords_ancla.append(np.round(pt_n).astype(np.float32))
                 patrones_puntos.append(pat_n.copy() if pat_n is not None else None)
                 patrones_base_puntos.append(pat_n.copy() if pat_n is not None else None)
@@ -1369,7 +1437,21 @@ while cap.isOpened():
 
     intensidad_actual = magnitud_mov if rachas_movimiento >= CUADROS_MIN_SISMO else 0.0
 
+    # Envolvente: intensidad SOSTENIDA de los ultimos ~0.5 s (un sismo hace vaiven: el valor de un cuadro
+    # pasa por cero en cada cambio de sentido y un solo cuadro atipico no debe fijar el nivel)
+    ventana_mov.append(intensidad_actual)
+    intensidad_env = envolvente_intensidad(ventana_mov)
+    actualizar_umbrales_gauge(W_img, fps_medido if fps_medido > 5.0 else fps_cam)
+    # Si cambian los umbrales reales (segun los fps), se redibujan los numeros bajo la barra y del grafico
+    umbral_lbl = (round(_U_FUERTE * 2) / 2, round(_U_TERR * 2) / 2)
+    if umbral_lbl != umbral_lbl_dibujado and (ahora - t_ultima_base) > 1.0:
+        BASE_INTERFAZ = construir_base(INFO_CAMARA)
+        umbral_lbl_dibujado = umbral_lbl
+        t_ultima_base = ahora
+
     if cant_actual == 0 and modo_manual:
+        ventana_mov.clear()
+        intensidad_env = 0.0
         nivel_retenido = 0
         estado_retenido = "Sin Puntos - EN ESPERA"
         color_retenido = GRIS
@@ -1381,37 +1463,40 @@ while cap.isOpened():
             pos_total_y += dy_frame
 
         fps_ref = fps_medido if fps_medido > 5.0 else fps_cam
-        estado_actual, color_actual, nivel_actual = evaluar_nivel(intensidad_actual, W_img, fps_ref)
+        estado_actual, color_actual, nivel_actual = evaluar_nivel(intensidad_env, W_img, fps_ref)
 
         if nivel_actual >= nivel_retenido and nivel_actual > 0:
             nivel_retenido = nivel_actual
             estado_retenido = estado_actual
             color_retenido = color_actual
-            intensidad_retenida = max(intensidad_retenida, intensidad_actual)
+            intensidad_retenida = max(intensidad_retenida, intensidad_env)
             ultimo_pico_t = ahora
         elif nivel_retenido > 0:
-            if intensidad_actual >= intensidad_retenida * 0.6:
-                intensidad_retenida = intensidad_actual
+            if intensidad_env >= intensidad_retenida * 0.6:
+                intensidad_retenida = intensidad_env
             if (ahora - ultimo_pico_t) > TIEMPO_RETENCION:
                 nivel_retenido = nivel_actual
                 estado_retenido = estado_actual
                 color_retenido = color_actual
-                intensidad_retenida = intensidad_actual
+                intensidad_retenida = intensidad_env
                 if nivel_actual > 0:
                     ultimo_pico_t = ahora
         elif nivel_retenido == 0:
             estado_retenido = estado_actual
             color_retenido = color_actual
-            intensidad_retenida = intensidad_actual
+            intensidad_retenida = intensidad_env
 
-    if nivel_retenido > 0:
-        intensidad_barra = max(intensidad_actual, intensidad_retenida * 0.75)
-    else:
-        intensidad_barra = intensidad_actual
-
-    objetivo_gauge = pos_gauge(intensidad_barra)
-    velocidad_gauge = 0.55 if objetivo_gauge > gauge_t else 0.18
-    gauge_t += (objetivo_gauge - gauge_t) * velocidad_gauge
+    # La barra sube rapido y baja suave (constantes de tiempo en segundos, independientes de los fps)
+    dt_barra = min(0.25, max(1e-3, dt_frame))
+    if intensidad_env > intensidad_suave:
+        tau_barra = TAU_SUBIDA_BARRA
+    else:   # baja suave mientras el nivel sigue retenido; rapido cuando ya volvio a Normal
+        tau_barra = TAU_BAJADA_BARRA if nivel_retenido > 0 else TAU_BAJADA_NORMAL
+    intensidad_suave += (intensidad_env - intensidad_suave) * (1.0 - math.exp(-dt_barra / tau_barra))
+    if intensidad_env <= 0.0 and intensidad_suave < 0.03:
+        intensidad_suave = 0.0
+    intensidad_barra = intensidad_suave
+    gauge_t = pos_gauge(intensidad_barra)
 
     trayectoria.append((pos_total_x, pos_total_y))
     historial_intensidad.append(intensidad_barra)
@@ -1485,7 +1570,7 @@ while cap.isOpened():
     if tecla == ord("c"):
         modo_manual = False
         p0 = detectar_puntos_distribuidos(curr_gray, max_puntos=MAX_PUNTOS_AUTO, cajas_personas=cajas_personas_actuales)
-        registrar_patrones_puntos(curr_gray, p0)
+        registrar_patrones_puntos(curr_bgr, p0)
     if tecla == ord("r"):
         pos_total_x = 0.0
         pos_total_y = 0.0
