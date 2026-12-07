@@ -1,4 +1,14 @@
 import csv
+import glob
+import re
+from datetime import datetime, timedelta
+
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    OPENPYXL_OK = True
+except ImportError:      # sin openpyxl el detalle de cada sismo se guarda como CSV aparte
+    OPENPYXL_OK = False
 import math
 import os
 import platform
@@ -56,6 +66,11 @@ UMBRAL_COLOR_RECUPERACION = 32.0  # Mas estricto para REENGANCHAR un punto perdi
 
 CARPETA_GRABACIONES = "grabaciones_sismos"
 ARCHIVO_REGISTRO_CSV = os.path.join(CARPETA_GRABACIONES, "registro_sismos.csv")
+ARCHIVO_REGISTRO_XLSX = os.path.join(CARPETA_GRABACIONES, "registro_sismos.xlsx")   # 1 hoja por sismo
+ARCHIVO_REGISTRO_ANTERIOR = os.path.join(CARPETA_GRABACIONES, "registro_sismos_formato_anterior.csv")
+ARCHIVO_REGISTRO_PENDIENTE = os.path.join(CARPETA_GRABACIONES, "registro_sismos_pendiente.csv")
+# Separador decimal de los CSV. "," para Excel en espanol (Chile, España...), "." si tu Excel usa punto.
+CSV_DECIMAL = ","
 
 pos_total_x = 0.0
 pos_total_y = 0.0
@@ -845,69 +860,360 @@ def clasificacion_csv(nivel):
     }.get(nivel, "Normal")
 
 
+# ======================= CSV DE RESUMEN (1 fila por sismo) =======================
 ENCABEZADOS_CSV = [
     "Evento",
     "Fecha",
     "Inicio",
     "Fin",
-    "Duración",
+    "Duración (s)",
     "Tipo",
-    "Max Izq (-X)",
-    "Max Der (+X)",
-    "Max Abj (-Y)",
-    "Max Arr (+Y)",
+    "Max Izq (px)",
+    "Max Der (px)",
+    "Max Abj (px)",
+    "Max Arr (px)",
     "Archivo de Video",
+    "Detalle por segundo",
 ]
 
 
-def centrar_celdas(valores):
-    anchos_excel = [10, 12, 10, 10, 10, 16, 14, 14, 14, 14, 45]
-    fila_centrada = []
-    for i, val in enumerate(valores):
-        ancho = anchos_excel[i] if i < len(anchos_excel) else len(str(val)) + 4
-        fila_centrada.append(str(val).center(ancho))
-    return fila_centrada
+def _num_csv(valor, decimales=2):
+    """Numero listo para el CSV, con el separador decimal que lee tu Excel (ver CSV_DECIMAL)."""
+    return f"{valor:.{decimales}f}".replace(".", CSV_DECIMAL)
+
+
+def _ids_en_csv(ruta):
+    """Numeros de evento (#001, #002...) que ya existen en un CSV de registro."""
+    ids = []
+    if not os.path.exists(ruta):
+        return ids
+    try:
+        with open(ruta, mode="r", encoding="utf-8-sig", errors="replace") as f:
+            for fila in csv.reader(f, delimiter=";"):
+                if fila:
+                    m = re.fullmatch(r"#?(\d+)", fila[0].strip())
+                    if m:
+                        ids.append(int(m.group(1)))
+    except OSError:
+        pass
+    return ids
+
+
+def _es_formato_anterior(ruta):
+    try:
+        with open(ruta, mode="r", encoding="utf-8-sig", errors="replace") as f:
+            return f.readline().strip().startswith("REGISTRO DE MONITOREO")
+    except OSError:
+        return False
 
 
 def inicializar_carpeta_registro():
     os.makedirs(CARPETA_GRABACIONES, exist_ok=True)
+
+
+def _preparar_csv_resumen():
+    """Solo se usa en el respaldo en CSV (sin Excel). Deja listo registro_sismos.csv con su encabezado."""
+    global ARCHIVO_REGISTRO_CSV
+    inicializar_carpeta_registro()
+
+    # El CSV de versiones anteriores tenia titulo, celdas rellenas con espacios y unidades dentro del numero
+    # ("-10.00 px"): no sirve para analizar. Se conserva INTACTO como copia y se empieza uno limpio.
+    if os.path.exists(ARCHIVO_REGISTRO_CSV) and _es_formato_anterior(ARCHIVO_REGISTRO_CSV):
+        destino = ARCHIVO_REGISTRO_ANTERIOR
+        if os.path.exists(destino):
+            destino = destino.replace(".csv", f"_{int(time.time())}.csv")
+        try:
+            os.replace(ARCHIVO_REGISTRO_CSV, destino)
+            print(f"[Registro] El registro anterior se conservo en {destino}; se creo uno nuevo con formato limpio.")
+        except OSError:       # abierto en Excel
+            ARCHIVO_REGISTRO_CSV = ARCHIVO_REGISTRO_CSV.replace(".csv", "_nuevo.csv")
+            print(f"[Registro] No se pudo mover el registro anterior (¿abierto en Excel?). Se usa {ARCHIVO_REGISTRO_CSV}")
+
     if not os.path.exists(ARCHIVO_REGISTRO_CSV) or os.path.getsize(ARCHIVO_REGISTRO_CSV) == 0:
         with open(ARCHIVO_REGISTRO_CSV, mode="w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f, delimiter=";")
-            writer.writerow(["REGISTRO DE MONITOREO SÍSMICO CARTESIANO"])
-            writer.writerow([])
-            writer.writerow(centrar_celdas(ENCABEZADOS_CSV))
+            csv.writer(f, delimiter=";").writerow(ENCABEZADOS_CSV)
+
+
+def _ids_en_xlsx(ruta):
+    """Numeros de sismo ya registrados en la hoja 'Resumen' del Excel."""
+    ids = []
+    if not OPENPYXL_OK or not os.path.exists(ruta):
+        return ids
+    try:
+        wb = openpyxl.load_workbook(ruta, read_only=True)
+        if "Resumen" in wb.sheetnames:
+            for fila in wb["Resumen"].iter_rows(min_col=1, max_col=1, values_only=True):
+                m = re.fullmatch(r"#?(\d+)", str(fila[0]).strip()) if fila and fila[0] is not None else None
+                if m:
+                    ids.append(int(m.group(1)))
+        wb.close()
+    except Exception:
+        pass
+    return ids
 
 
 def obtener_siguiente_num_evento():
-    if not os.path.exists(ARCHIVO_REGISTRO_CSV):
-        return 1
-    with open(ARCHIVO_REGISTRO_CSV, mode="r", encoding="utf-8-sig") as f:
-        filas = list(csv.reader(f, delimiter=";"))
-    eventos = [r for r in filas[3:] if any(c.strip() for c in r)]
-    return len(eventos) + 1
+    """Siguiente numero de sismo: el mayor ya usado (Excel, CSV o detalles sueltos) mas uno."""
+    ids = _ids_en_xlsx(ARCHIVO_REGISTRO_XLSX)
+    for ruta in glob.glob(os.path.join(CARPETA_GRABACIONES, "registro_sismos*.csv")):
+        ids += _ids_en_csv(ruta)
+    for ruta in glob.glob(os.path.join(CARPETA_GRABACIONES, "sismo_*_detalle.*")):
+        m = re.search(r"sismo_(\d+)_detalle", os.path.basename(ruta))
+        if m:
+            ids.append(int(m.group(1)))
+    return (max(ids) if ids else 0) + 1
 
 
-def guardar_evento_csv(fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_izq, max_der, max_abj, max_arr, nombre_archivo):
-    inicializar_carpeta_registro()
-    num_evento = obtener_siguiente_num_evento()
+def guardar_evento_csv(num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_izq, max_der, max_abj,
+                       max_arr, nombre_archivo, nombre_detalle=""):
+    """Respaldo: agrega el sismo a registro_sismos.csv (solo se usa cuando no se pudo guardar en Excel)."""
+    _preparar_csv_resumen()
+    fecha_linda = time.strftime("%d/%m/%Y", time.strptime(fecha_ini, "%Y-%m-%d"))
+    fila = [
+        f"#{num_evento:03d}", fecha_linda, hora_ini, hora_fin, _num_csv(duracion), clasificacion_csv(nivel_max),
+        _num_csv(max_izq), _num_csv(max_der), _num_csv(max_abj), _num_csv(max_arr), nombre_archivo, nombre_detalle,
+    ]
+    try:
+        with open(ARCHIVO_REGISTRO_CSV, mode="a", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f, delimiter=";").writerow(fila)
+    except PermissionError:
+        # El CSV esta abierto en Excel (Windows lo bloquea): el sismo NO se pierde, queda en un archivo aparte
+        nuevo = not os.path.exists(ARCHIVO_REGISTRO_PENDIENTE) or os.path.getsize(ARCHIVO_REGISTRO_PENDIENTE) == 0
+        with open(ARCHIVO_REGISTRO_PENDIENTE, mode="a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            if nuevo:
+                w.writerow(ENCABEZADOS_CSV)
+            w.writerow(fila)
+        print(f"[Registro] {os.path.basename(ARCHIVO_REGISTRO_CSV)} esta abierto: el sismo #{num_evento:03d} "
+              f"se guardo en {ARCHIVO_REGISTRO_PENDIENTE}")
+    return num_evento
+
+
+def guardar_sismo_en_csv(num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_izq, max_der, max_abj,
+                         max_arr, nombre_archivo, muestras, ancho_img, fps):
+    """Respaldo sin Excel: fila en registro_sismos.csv + un CSV con el detalle por segundo (mismo nombre del video)."""
+    nombre_detalle = os.path.splitext(nombre_archivo)[0] + ".csv"
+    filas = agrupar_por_segundo(muestras, fecha_ini, hora_ini, ancho_img, fps)
+    _escribir_csv_evento(os.path.join(CARPETA_GRABACIONES, nombre_detalle), filas)
+    guardar_evento_csv(num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max, max_izq, max_der, max_abj,
+                       max_arr, nombre_archivo, nombre_detalle)
+    return os.path.join(CARPETA_GRABACIONES, nombre_detalle)
+
+
+# ======================= DETALLE POR SEGUNDO (1 hoja de Excel y 1 CSV por sismo) =======================
+ENCABEZADOS_DETALLE = [
+    "Segundo",
+    "Hora",
+    "En el video",              # minuto:segundo del video donde empieza ese segundo
+    "Amplitud X (px)",          # cuanto se balanceo de lado a lado en ese segundo (pico a pico)
+    "Amplitud Y (px)",          # cuanto se balanceo arriba/abajo en ese segundo
+    "Tipo",
+]
+ANCHOS_DETALLE = [15, 11, 12, 16, 16, 13, 14, 14]   # las ultimas 2 columnas son del bloque de datos de arriba
+COLOR_TIPO_XLSX = {"Leve": "FFE699", "Fuerte": "F4B183", "Terremoto": "FF7C80", "Residual": "E2EFDA"}
+
+
+def clasificacion_segundo(nivel):
+    return {1: "Leve", 2: "Fuerte", 3: "Terremoto"}.get(nivel, "Residual")
+
+
+def _mmss(seg):
+    seg = max(0, int(seg))
+    return f"{seg // 60}:{seg % 60:02d}"
+
+
+def agrupar_por_segundo(muestras, fecha_ini, hora_ini, ancho_img, fps):
+    """
+    Resume el movimiento de cada segundo del sismo. Segundo 1 = primer segundo desde que se detecto.
+    Cada muestra: (t_rel, dx, dy, magnitud, intensidad, pos_x, pos_y, t_video).
+    X: + derecha / - izquierda.  Y: + arriba / - abajo.
+    """
+    if not muestras:
+        return []
+    t0 = datetime.strptime(f"{fecha_ini} {hora_ini}", "%Y-%m-%d %H:%M:%S")
+    n_seg = int(muestras[-1][0]) + 1
+    filas = []
+    # posicion al inicio del primer segundo = posicion tras el primer cuadro menos su propio movimiento
+    pos_x_ant = muestras[0][5] - muestras[0][1]
+    pos_y_ant = muestras[0][6] - muestras[0][2]
+    t_video_ant = muestras[0][7] - 1.0
+    for s in range(n_seg):
+        m = [x for x in muestras if int(x[0]) == s]
+        if m:
+            xs = [pos_x_ant] + [x[5] for x in m]      # incluye de donde partio este segundo
+            ys = [pos_y_ant] + [x[6] for x in m]
+            amp_x = max(xs) - min(xs)
+            amp_y = max(ys) - min(ys)
+            inten_max = max(x[4] for x in m)      # solo para clasificar el segundo (Leve / Fuerte / Terremoto)
+            t_video = m[0][7]
+            pos_x_ant, pos_y_ant = m[-1][5], m[-1][6]
+            nivel = evaluar_nivel(inten_max, ancho_img, fps)[2]
+        else:
+            amp_x = amp_y = inten_max = 0.0
+            t_video = t_video_ant + 1.0
+            nivel = 0
+        t_video_ant = t_video
+        filas.append([
+            s + 1,
+            (t0 + timedelta(seconds=s)).strftime("%H:%M:%S"),
+            _mmss(t_video),
+            round(amp_x, 2),
+            round(amp_y, 2),
+            clasificacion_segundo(nivel),
+        ])
+    return filas
+
+
+def _escribir_csv_evento(ruta, filas):
+    """CSV del sismo: una tabla limpia (un encabezado y una fila por segundo), lista para Excel o pandas."""
+    with open(ruta, mode="w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(ENCABEZADOS_DETALLE)
+        for fila in filas:
+            w.writerow([_num_csv(v) if isinstance(v, float) else v for v in fila])
+
+
+def _px_signo(valor, signo):
+    """'+15.50 px' / '-2.00 px'; el cero se muestra sin signo ('0.00 px'), no como '-0.00 px'."""
+    return f"{signo}{valor:.2f} px" if round(valor, 2) > 0 else "0.00 px"
+
+
+def _escribir_hoja_evento(ws, num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max,
+                          max_izq, max_der, max_abj, max_arr, nombre_archivo, filas):
+    fina = Side(style="thin", color="BFBFBF")
+    borde = Border(left=fina, right=fina, top=fina, bottom=fina)
+    centro = Alignment(horizontal="center", vertical="center")
     fecha_linda = time.strftime("%d/%m/%Y", time.strptime(fecha_ini, "%Y-%m-%d"))
 
-    with open(ARCHIVO_REGISTRO_CSV, mode="a", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f, delimiter=";")
-        writer.writerow(centrar_celdas([
-            f"#{num_evento:03d}",
-            fecha_linda,
-            hora_ini,
-            hora_fin,
-            f"{duracion:.2f} s",
-            clasificacion_csv(nivel_max),
-            f"-{max_izq:.2f} px",
-            f"+{max_der:.2f} px",
-            f"-{max_abj:.2f} px",
-            f"+{max_arr:.2f} px",
-            nombre_archivo,
-        ]))
+    ws["A1"] = f"SISMO #{num_evento:03d} - {clasificacion_csv(nivel_max)}"
+    ws["A1"].font = Font(bold=True, size=14, color="1F3864")
+    info = [
+        ("Fecha", fecha_linda), ("Inicio", hora_ini), ("Fin", hora_fin), ("Duración", f"{duracion:.2f} s"),
+        ("Max Izq (-X)", _px_signo(max_izq, "-")), ("Max Der (+X)", _px_signo(max_der, "+")),
+        ("Max Abj (-Y)", _px_signo(max_abj, "-")), ("Max Arr (+Y)", _px_signo(max_arr, "+")),
+    ]
+    for i, (k, v) in enumerate(info):
+        fila, col = 2 + i // 4, 1 + (i % 4) * 2
+        ws.cell(row=fila, column=col, value=k).font = Font(bold=True, color="595959")
+        ws.cell(row=fila, column=col + 1, value=v).alignment = Alignment(horizontal="left", indent=1)
+    ws["A4"] = "Video"
+    ws["A4"].font = Font(bold=True, color="595959")
+    ws["B4"] = nombre_archivo
+    ws["A5"] = "Cada fila es un segundo del sismo   |   X: + derecha / - izquierda   |   Y: + arriba / - abajo"
+    ws["A5"].font = Font(italic=True, color="7F7F7F")
+
+    fila_enc = 7
+    for j, h in enumerate(ENCABEZADOS_DETALLE, start=1):
+        c = ws.cell(row=fila_enc, column=j, value=h)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F3864")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = borde
+    ws.row_dimensions[fila_enc].height = 32
+
+    for i, fila in enumerate(filas):
+        r = fila_enc + 1 + i
+        for j, val in enumerate(fila, start=1):
+            c = ws.cell(row=r, column=j, value=val)
+            c.alignment = centro
+            c.border = borde
+            if isinstance(val, float):
+                c.number_format = "0.00"
+        tipo = ws.cell(row=r, column=len(ENCABEZADOS_DETALLE))
+        tipo.fill = PatternFill("solid", fgColor=COLOR_TIPO_XLSX.get(tipo.value, "FFFFFF"))
+        tipo.font = Font(bold=True)
+
+    for j, ancho in enumerate(ANCHOS_DETALLE, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = ancho
+    ws.freeze_panes = ws.cell(row=fila_enc + 1, column=1)
+
+
+def _preparar_resumen(wb):
+    ws = wb.create_sheet("Resumen", 0)
+    ws["A1"] = "REGISTRO DE MONITOREO SÍSMICO CARTESIANO"
+    ws["A1"].font = Font(bold=True, size=14, color="1F3864")
+    encabezados = ENCABEZADOS_CSV[:-1] + ["Hoja del sismo"]
+    for j, h in enumerate(encabezados, start=1):
+        c = ws.cell(row=3, column=j, value=h)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F3864")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for j, ancho in enumerate([10, 12, 10, 10, 13, 14, 13, 13, 13, 13, 48, 24], start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = ancho
+    ws.freeze_panes = "A4"
+    return ws
+
+
+def guardar_detalle_sismo(num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max,
+                          max_izq, max_der, max_abj, max_arr, nombre_archivo, muestras, ancho_img, fps):
+    """
+    Guarda el sismo en registro_sismos.xlsx, en su PROPIA hoja ('Sismo 001 ...') con una fila por segundo.
+    La hoja 'Resumen' lista todos los sismos con un enlace a cada hoja. Requiere openpyxl.
+    """
+    filas = agrupar_por_segundo(muestras, fecha_ini, hora_ini, ancho_img, fps)
+    args_hoja = (num_evento, fecha_ini, hora_ini, hora_fin, duracion, nivel_max,
+                 max_izq, max_der, max_abj, max_arr, nombre_archivo, filas)
+
+    nombre_hoja = f"Sismo {num_evento:03d} {hora_ini.replace(':', '-')}"
+    try:
+        wb = None
+        if os.path.exists(ARCHIVO_REGISTRO_XLSX):
+            try:
+                wb = openpyxl.load_workbook(ARCHIVO_REGISTRO_XLSX)
+            except PermissionError:
+                raise
+            except Exception:
+                # Archivo danado: se conserva aparte (no se borra) y se empieza uno nuevo
+                danado = ARCHIVO_REGISTRO_XLSX.replace(".xlsx", f"_danado_{int(time.time())}.xlsx")
+                os.replace(ARCHIVO_REGISTRO_XLSX, danado)
+                print(f"[Registro] registro_sismos.xlsx estaba danado: se guardo como {danado}")
+                wb = None
+        if wb is None:
+            wb = openpyxl.Workbook()
+            wb.remove(wb.active)
+            _preparar_resumen(wb)
+        if "Resumen" not in wb.sheetnames:
+            _preparar_resumen(wb)
+        base, k = nombre_hoja, 2
+        while nombre_hoja in wb.sheetnames:
+            nombre_hoja, k = f"{base} ({k})", k + 1
+
+        ws = wb.create_sheet(nombre_hoja)
+        _escribir_hoja_evento(ws, *args_hoja)
+
+        res = wb["Resumen"]
+        fecha_linda = time.strftime("%d/%m/%Y", time.strptime(fecha_ini, "%Y-%m-%d"))
+        res.append([
+            f"#{num_evento:03d}", fecha_linda, hora_ini, hora_fin, round(duracion, 2), clasificacion_csv(nivel_max),
+            round(max_izq, 2), round(max_der, 2), round(max_abj, 2), round(max_arr, 2), nombre_archivo, nombre_hoja,
+        ])
+        r = res.max_row
+        for j, c in enumerate(res[r], start=1):
+            c.alignment = Alignment(horizontal="center")
+            if j in (5, 7, 8, 9, 10):
+                c.number_format = "0.00"
+        enlace = res.cell(row=r, column=12)
+        enlace.hyperlink = f"#'{nombre_hoja}'!A1"
+        enlace.font = Font(color="0563C1", underline="single")
+        # Guardado atomico: si algo falla a mitad de camino, el archivo anterior queda intacto
+        tmp = ARCHIVO_REGISTRO_XLSX + ".tmp"
+        wb.save(tmp)
+        os.replace(tmp, ARCHIVO_REGISTRO_XLSX)
+        return ARCHIVO_REGISTRO_XLSX
+    except PermissionError:
+        try:
+            os.remove(ARCHIVO_REGISTRO_XLSX + ".tmp")
+        except OSError:
+            pass
+        # El Excel esta abierto (Windows lo bloquea): el sismo NO se pierde, se guarda en su propio archivo
+        ruta = os.path.join(CARPETA_GRABACIONES, f"sismo_{num_evento:03d}_detalle.xlsx")
+        wb2 = openpyxl.Workbook()
+        ws2 = wb2.active
+        ws2.title = nombre_hoja
+        _escribir_hoja_evento(ws2, *args_hoja)
+        wb2.save(ruta)
+        print(f"[Registro] registro_sismos.xlsx esta abierto: el sismo #{num_evento:03d} se guardo en {ruta}")
+        return ruta
 
 
 def _a_gris(img):
@@ -1221,6 +1527,8 @@ hora_inicio_ev = ""
 t_inicio_ev = 0.0
 t_ultimo_mov_ev = 0.0
 nivel_max_ev = 0
+frames_video_ev = 0   # cuadros ya escritos en el video del sismo (para ubicar cada segundo en el video)
+muestras_ev = []   # (t_rel, dx, dy, magnitud, intensidad, pos_x, pos_y) por cuadro mientras el sismo esta activo
 
 max_izq_ev = 0.0
 max_der_ev = 0.0
@@ -1239,6 +1547,9 @@ BASE_INTERFAZ = construir_base(INFO_CAMARA)
 umbral_lbl_dibujado = (round(_U_FUERTE * 2) / 2, round(_U_TERR * 2) / 2)
 t_ultima_base = 0.0
 contador_eventos = obtener_siguiente_num_evento() - 1
+if not OPENPYXL_OK:
+    print("[Registro] Aviso: falta 'openpyxl' para guardar cada sismo en una hoja de Excel. "
+          "Instalalo con:  pip install openpyxl   (mientras tanto, cada sismo se guarda en CSV)")
 
 trayectoria = deque(maxlen=150)
 historial_intensidad = deque(maxlen=200)
@@ -1272,18 +1583,24 @@ def finalizar_grabacion():
     if os.path.exists(ruta_temp_video):
         os.replace(ruta_temp_video, ruta_final)
 
-    guardar_evento_csv(
-        fecha_inicio_ev,
-        hora_inicio_ev,
-        hora_fin_ev,
-        duracion,
-        nivel_max_ev,
-        max_izq_ev,
-        max_der_ev,
-        max_abj_ev,
-        max_arr_ev,
-        nombre_final,
-    )
+    num_ev = max(obtener_siguiente_num_evento(), contador_eventos + 1)
+    fps_reg = fps_medido if fps_medido > 5.0 else fps_cam
+    args_reg = (num_ev, fecha_inicio_ev, hora_inicio_ev, hora_fin_ev, duracion, nivel_max_ev,
+                max_izq_ev, max_der_ev, max_abj_ev, max_arr_ev, nombre_final, list(muestras_ev), W_img, fps_reg)
+
+    guardado = None
+    if OPENPYXL_OK:
+        try:
+            guardado = guardar_detalle_sismo(*args_reg)
+        except Exception as e:      # el monitoreo nunca debe caerse por un problema al guardar el registro
+            print(f"[Registro] No se pudo guardar el sismo #{num_ev:03d} en Excel: {e}")
+    if guardado is None:
+        # Sin Excel (openpyxl no instalado o fallo): se guarda en CSV para no perder el sismo
+        try:
+            guardar_sismo_en_csv(*args_reg)
+        except Exception as e:
+            print(f"[Registro] No se pudo guardar el sismo #{num_ev:03d}: {e}")
+    muestras_ev.clear()
     contador_eventos += 1
 
     # Reiniciar automaticamente X y Y al terminar de grabar
@@ -1517,6 +1834,7 @@ while cap.isOpened():
             hora_inicio_ev = time.strftime("%H:%M:%S")
             t_inicio_ev = ahora
             nivel_max_ev = nivel_retenido
+            muestras_ev.clear()
 
             max_izq_ev = abs(min(0.0, pos_total_x))
             max_der_ev = max(0.0, pos_total_x)
@@ -1527,6 +1845,7 @@ while cap.isOpened():
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             writer_video = cv2.VideoWriter(ruta_temp_video, fourcc, fps_cam, (W_img, H_img))
 
+            frames_video_ev = len(buffer_previo)
             for f_prev in buffer_previo:
                 writer_video.write(f_prev)
             buffer_previo.clear()
@@ -1543,8 +1862,19 @@ while cap.isOpened():
             if pos_total_y > 0 and pos_total_y > max_arr_ev:
                 max_arr_ev = pos_total_y
 
+        # Muestra para el detalle por segundo (solo mientras el sismo esta activo)
+        muestras_ev.append((
+            ahora - t_inicio_ev,
+            dx_frame if movimiento_sismico_valido else 0.0,
+            dy_frame if movimiento_sismico_valido else 0.0,
+            magnitud_mov if movimiento_sismico_valido else 0.0,
+            intensidad_env, pos_total_x, pos_total_y,
+            frames_video_ev / float(fps_cam),
+        ))
+
         if writer_video is not None:
             writer_video.write(frame)
+            frames_video_ev += 1
     else:
         if grabando:
             if writer_video is not None:
