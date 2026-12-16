@@ -81,6 +81,7 @@ PIXELES_ORILLA_PARA_IGNORAR = 30  # Cambio en esa franja que indica que algo ent
 SEGUNDOS_IGNORAR_AREA = 1.0       # El area no se mide mientras cruzan y hasta este tiempo despues
 
 # Codigos ArUco
+MARGEN_AREA_DEL_CODIGO = 1.0   # Area que define un codigo: su borde queda a este multiplo del tamano del codigo
 SEGUNDOS_PARA_OLVIDAR_CODIGO = 1.0     # s que se recuerda un codigo que dejo de verse
 
 posicion_acumulada_x = 0.0
@@ -1260,6 +1261,13 @@ def rectangulo_del_codigo(esquinas, ancho, alto, margen=8):
     return (max(0, x - margen), max(0, y - margen), min(ancho, x + ancho_codigo + margen), min(alto, y + alto_codigo + margen))
 
 
+def area_alrededor_del_codigo(esquinas, ancho, alto):
+    """Area de interes que define un codigo: el codigo en el centro y espacio a su alrededor."""
+    _, _, ancho_codigo, alto_codigo = cv2.boundingRect(esquinas)
+    margen = int(MARGEN_AREA_DEL_CODIGO * max(ancho_codigo, alto_codigo))
+    return rectangulo_del_codigo(esquinas, ancho, alto, margen)
+
+
 crear_carpeta_registro()
 
 INDICE_CAMARA = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0
@@ -1350,7 +1358,7 @@ areas = []                   # areas de interes: {"rectangulo": (x1, y1, x2, y2)
 inicio_arrastre = fin_arrastre = None
 DETECTORES_DE_CODIGOS = crear_detectores_de_codigos()
 codigos_vistos = {}
-modo = "AREAS"               # "AREAS", "CODIGO" o "CODIGO_EN_AREAS" (codigos solo dentro de las areas); tecla M
+modo = "AREAS"               # "AREAS", "CODIGO", "CODIGO_EN_AREAS" (codigos solo dentro de las areas) o "AREA_EN_CODIGO" (el codigo define el area); tecla M
 
 
 def finalizar_grabacion():
@@ -1404,7 +1412,7 @@ def finalizar_grabacion():
 def manejar_mouse(evento_mouse, x, y, flags, param):
     """Arrastrar = nueva area de interes. Clic derecho dentro de un area = quitarla."""
     global inicio_arrastre, fin_arrastre
-    if modo == "CODIGO":          # en ese modo no se dibujan areas
+    if modo in ("CODIGO", "AREA_EN_CODIGO"):          # en esos modos no se dibujan areas a mano
         return
     x = max(0, min(x, ANCHO_CAMARA - 1))
     y = max(0, min(y, ALTO_CAMARA - 1))
@@ -1461,14 +1469,26 @@ while camara.isOpened():
     se_mueven_juntos = False
     objetivos_visibles = 0
 
-    if modo in ("CODIGO", "CODIGO_EN_AREAS"):
+    if modo in ("CODIGO", "CODIGO_EN_AREAS", "AREA_EN_CODIGO"):
         rectangulos_permitidos = [a["rectangulo"] for a in areas] if modo == "CODIGO_EN_AREAS" else None
         seguir_codigos(gris_actual, imagen_camara, DETECTORES_DE_CODIGOS, codigos_vistos, momento_actual,
                        rectangulos_permitidos)
         # se toleran unas decimas sin detectarlo (al sacudirlo la imagen sale borrosa)
-        objetivos = [{"rectangulo": rectangulo_del_codigo(codigo["esquinas"], ANCHO_CAMARA, ALTO_CAMARA)}
-                     for codigo in codigos_vistos.values() if momento_actual - codigo["ultima_vez"] < 0.4]
-        personas = []        # un codigo reconocido es un objeto: no se descarta por personas
+        codigos_activos = [codigo for codigo in codigos_vistos.values() if momento_actual - codigo["ultima_vez"] < 0.4]
+        if modo == "AREA_EN_CODIGO":
+            # el codigo marca donde mirar: se miden los objetos que hay a su alrededor, como en un area de interes
+            objetivos = []
+            for codigo in codigos_activos:
+                area_del_codigo = codigo.setdefault("area", {"ultimo_movimiento": 0.0, "momento_ocupada": 0.0})
+                area_del_codigo["rectangulo"] = area_alrededor_del_codigo(codigo["esquinas"], ANCHO_CAMARA, ALTO_CAMARA)
+                if cruza_la_orilla(gris_anterior, gris_actual, area_del_codigo["rectangulo"]):
+                    area_del_codigo["momento_ocupada"] = momento_actual
+                objetivos.append(area_del_codigo)
+            personas = personas_detectadas
+        else:
+            objetivos = [{"rectangulo": rectangulo_del_codigo(codigo["esquinas"], ANCHO_CAMARA, ALTO_CAMARA)}
+                         for codigo in codigos_activos]
+            personas = []    # un codigo reconocido es un objeto: no se descarta por personas
     else:
         for area in areas:
             if cruza_la_orilla(gris_anterior, gris_actual, area["rectangulo"]):
@@ -1488,11 +1508,18 @@ while camara.isOpened():
 
     historial_movimientos.append((movimiento_x, movimiento_y))
 
-    for numero_area, area in enumerate(areas if modo == "AREAS" else [], start=1):
+    if modo == "AREAS":
+        areas_a_dibujar = [(f"AREA {numero}", area) for numero, area in enumerate(areas, start=1)]
+    elif modo == "AREA_EN_CODIGO":
+        areas_a_dibujar = [(f"AREA DEL ID {clave[1]}", codigo["area"]) for clave, codigo in codigos_vistos.items()
+                           if "area" in codigo and momento_actual - codigo["ultima_vez"] < 0.4]
+    else:
+        areas_a_dibujar = []
+    for nombre_area, area in areas_a_dibujar:
         rectangulo = area["rectangulo"]
         if momento_actual - area.get("momento_ocupada", 0.0) < SEGUNDOS_IGNORAR_AREA:
             cv2.rectangle(imagen_camara, rectangulo[:2], rectangulo[2:], GRIS, 2)
-            escribir_texto(imagen_camara, f"AREA {numero_area}: PASA ALGUIEN (no cuenta)",
+            escribir_texto(imagen_camara, f"{nombre_area}: PASA ALGUIEN (no cuenta)",
                            (rectangulo[0] + 4, max(14, rectangulo[1] - 8)), 0.5, GRIS, 1, sombra=True)
             continue
         manchas = buscar_manchas_en_movimiento(gris_anterior, gris_actual, rectangulo)
@@ -1503,7 +1530,7 @@ while camara.isOpened():
         for (mancha_x, mancha_y, mancha_ancho, mancha_alto) in manchas:
             cv2.rectangle(imagen_camara, (mancha_x, mancha_y), (mancha_x + mancha_ancho, mancha_y + mancha_alto), AMARILLO, 1)
         cv2.rectangle(imagen_camara, rectangulo[:2], rectangulo[2:], color_area, 2)
-        escribir_texto(imagen_camara, f"AREA {numero_area}: " + ("MOVIMIENTO" if hay_movimiento else "QUIETA"),
+        escribir_texto(imagen_camara, f"{nombre_area}: " + ("MOVIMIENTO" if hay_movimiento else "QUIETA"),
               (rectangulo[0] + 4, max(14, rectangulo[1] - 8)), 0.5, color_area, 1, sombra=True)
     if modo == "CODIGO_EN_AREAS":
         for numero_area, area in enumerate(areas, start=1):
@@ -1521,7 +1548,8 @@ while camara.isOpened():
         cv2.rectangle(imagen_camara, inicio_arrastre, fin_arrastre, BLANCO, 1)
 
     nombre_modo = {"AREAS": "AREAS DE INTERES", "CODIGO": "SEGUIMIENTO DE CODIGO",
-                   "CODIGO_EN_AREAS": "CODIGO DENTRO DE AREAS"}[modo]
+                   "CODIGO_EN_AREAS": "CODIGO DENTRO DE AREAS",
+                   "AREA_EN_CODIGO": "AREA DEFINIDA POR EL CODIGO"}[modo]
     escribir_texto(imagen_camara, f"MODO: {nombre_modo}  (M = cambiar)", (10, ALTO_CAMARA - 12), 0.5, BLANCO, 1, sombra=True)
 
     # ---------- PASO 4: decidir si es sismo y de que nivel ----------
@@ -1680,7 +1708,7 @@ while camara.isOpened():
     if tecla == ord("q"):
         break
     if tecla in (ord("m"), ord("M")):
-        modo = {"AREAS": "CODIGO", "CODIGO": "CODIGO_EN_AREAS", "CODIGO_EN_AREAS": "AREAS"}[modo]
+        modo = {"AREAS": "CODIGO", "CODIGO": "CODIGO_EN_AREAS", "CODIGO_EN_AREAS": "AREA_EN_CODIGO", "AREA_EN_CODIGO": "AREAS"}[modo]
         inicio_arrastre = fin_arrastre = None
         codigos_vistos.clear()
         historial_movimientos.clear()
