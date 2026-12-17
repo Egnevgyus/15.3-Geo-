@@ -407,17 +407,16 @@ MARGEN, SEPARACION = 24, 16
 CUADRO_ESTADO = (MARGEN, 96, 640, 176)
 CUADRO_EJE_X = (MARGEN, 288, 312, 100)
 CUADRO_EJE_Y = (MARGEN + 328, 288, 312, 100)
-CUADRO_TRAYECTORIA = (MARGEN, 404, 312, 256)
-CUADRO_EVENTO = (MARGEN + 328, 404, 312, 256)
-CUADRO_CAMARA = (680, 96, 496, 340)
-CUADRO_INTENSIDAD = (680, 452, 496, 208)
+CUADRO_TRAYECTORIA = (MARGEN, 404, 640, 256)
+CUADRO_CAMARA = (680, 96, 496, 192)
+CUADRO_INTENSIDAD = (680, 304, 496, 356)
 CUADRO_RELOJ = (ANCHO_PANEL - MARGEN - 170, MARGEN, 170, 56)
 
 FONDO_ARRIBA = (46, 31, 21)
 FONDO_ABAJO = (15, 10, 7)
 COLOR_TARJETA = (44, 31, 23)
 COLOR_TARJETA_OSCURA = (31, 21, 15)
-COLOR_BORDE_TARJETA = (88, 70, 55)
+COLOR_BORDE_TARJETA = (64, 50, 40)
 GRIS_TENUE = (122, 110, 102)
 
 BARRA_NIVEL_X, BARRA_NIVEL_Y, BARRA_NIVEL_ALTO, BARRA_NIVEL_HUECO = CUADRO_ESTADO[0] + 28, CUADRO_ESTADO[1] + CUADRO_ESTADO[3] - 58, 12, 6
@@ -428,17 +427,10 @@ GRAFICO_INTENSIDAD = (CUADRO_INTENSIDAD[0] + 24, CUADRO_INTENSIDAD[1] + 46, CUAD
 
 
 def crear_fondo(alto, ancho):
-    degradado_vertical = np.linspace(0, 1, alto, dtype=np.float32)[:, None, None]
-    degradado_horizontal = np.linspace(0, 1, ancho, dtype=np.float32)[None, :, None]
-    fondo = np.array(FONDO_ARRIBA, np.float32) * (1 - degradado_vertical) + np.array(FONDO_ABAJO, np.float32) * degradado_vertical
-    fondo = fondo * (1 - 0.30 * np.abs(degradado_horizontal - 0.5) * 2)
-    fondo = np.clip(fondo, 0, 255).astype(np.uint8)
-    puntitos = fondo[14::28, 14::28].astype(np.int16) + 9
-    fondo[14::28, 14::28] = np.clip(puntitos, 0, 255).astype(np.uint8)
-    return fondo
+    return np.full((alto, ancho, 3), (26, 19, 14), np.uint8)
 
 
-def dibujar_tarjeta(imagen, x, y, ancho, alto, radio=16, relleno=COLOR_TARJETA, borde=COLOR_BORDE_TARJETA, opacidad=0.93, brillo=0.07):
+def dibujar_tarjeta(imagen, x, y, ancho, alto, radio=16, relleno=COLOR_TARJETA, borde=COLOR_BORDE_TARJETA, opacidad=0.93, brillo=0.0):
     alto_lienzo, ancho_lienzo = imagen.shape[:2]
     x0, y0, x1, y1 = max(0, x), max(0, y), min(ancho_lienzo, x + ancho), min(alto_lienzo, y + alto)
     if x1 - x0 < 8 or y1 - y0 < 8:
@@ -455,8 +447,7 @@ def dibujar_tarjeta(imagen, x, y, ancho, alto, radio=16, relleno=COLOR_TARJETA, 
 
 
 def dibujar_titulo_tarjeta(imagen, x, y, titulo, acento=CIAN):
-    cv2.rectangle(imagen, (x + 20, y + 17), (x + 23, y + 30), acento, -1)
-    escribir_texto(imagen, titulo, (x + 33, y + 29), 0.40, GRIS, 1, espaciado=2)
+    escribir_texto(imagen, titulo, (x + 20, y + 29), 0.40, GRIS, 1, espaciado=2)
 
 
 def recortar_texto(cadena, escala, ancho_maximo, grosor=1):
@@ -515,11 +506,10 @@ def dibujar_flecha(imagen, centro_x, centro_y, radio, direccion, color):
 def construir_fondo_panel(datos):
     imagen = crear_fondo(ALTO_PANEL, ANCHO_PANEL).copy()
 
-    dibujar_logo(imagen, MARGEN + 28, MARGEN + 28, 25, CIAN)
-    escribir_texto(imagen, "MONITOR SISMICO", (MARGEN + 70, MARGEN + 27), 0.92, BLANCO, 1, espaciado=3, sombra=True)
-    escribir_texto(imagen, "CAMARA FIJA  |  SOLO OBJETOS (SIN PERSONAS)", (MARGEN + 71, MARGEN + 48), 0.36, GRIS, 1, espaciado=2)
+    escribir_texto(imagen, "MONITOR SISMICO", (MARGEN, MARGEN + 27), 0.92, BLANCO, 1, espaciado=3)
+    escribir_texto(imagen, "CAMARA FIJA  |  SOLO OBJETOS (SIN PERSONAS)", (MARGEN + 1, MARGEN + 48), 0.36, GRIS, 1, espaciado=2)
 
-    for recuadro in (CUADRO_RELOJ, CUADRO_ESTADO, CUADRO_EJE_X, CUADRO_EJE_Y, CUADRO_TRAYECTORIA, CUADRO_EVENTO, CUADRO_CAMARA, CUADRO_INTENSIDAD):
+    for recuadro in (CUADRO_RELOJ, CUADRO_ESTADO, CUADRO_EJE_X, CUADRO_EJE_Y, CUADRO_TRAYECTORIA, CUADRO_CAMARA, CUADRO_INTENSIDAD):
         dibujar_tarjeta(imagen, *recuadro, radio=14 if recuadro is CUADRO_RELOJ else 18)
 
     x, y, ancho, alto = CUADRO_ESTADO
@@ -543,54 +533,34 @@ def construir_fondo_panel(datos):
     cv2.rectangle(imagen, (tray_x, tray_y), (tray_x + tray_ancho, tray_y + tray_alto), mezclar_colores(COLOR_TARJETA, GRIS, 0.22), 1, SUAVIZADO_BORDES)
     cv2.line(imagen, (tray_x, centro_y), (tray_x + tray_ancho, centro_y), mezclar_colores(COLOR_TARJETA, GRIS, 0.32), 1, SUAVIZADO_BORDES)
     cv2.line(imagen, (centro_x, tray_y), (centro_x, tray_y + tray_alto), mezclar_colores(COLOR_TARJETA, GRIS, 0.32), 1, SUAVIZADO_BORDES)
-    radio_maximo = min(tray_ancho, tray_alto) // 2
-    cv2.circle(imagen, (centro_x, centro_y), radio_maximo // 2, mezclar_colores(COLOR_TARJETA, GRIS, 0.2), 1, SUAVIZADO_BORDES)
-    cv2.circle(imagen, (centro_x, centro_y), radio_maximo, mezclar_colores(COLOR_TARJETA, GRIS, 0.2), 1, SUAVIZADO_BORDES)
     escribir_texto(imagen, "+X", (tray_x + tray_ancho - 6, centro_y - 6), 0.34, GRIS, 1, ancla="der")
     escribir_texto(imagen, "+Y", (centro_x + 6, tray_y + 13), 0.34, GRIS, 1)
-    escribir_texto(imagen, "ORIGEN (0,0)", (tray_x + 6, tray_y + tray_alto - 6), 0.32, GRIS_TENUE, 1, espaciado=1)
-
-    x, y, ancho, alto = CUADRO_EVENTO
-    dibujar_titulo_tarjeta(imagen, x, y, "EVENTO Y REGISTRO")
-    ancho_casilla = (ancho - 40 - 12) // 2
-    for numero, etiqueta in enumerate(("IZQUIERDA (-X)", "DERECHA (+X)", "ABAJO (-Y)", "ARRIBA (+Y)")):
-        casilla_x = x + 20 + (numero % 2) * (ancho_casilla + 12)
-        casilla_y = y + 82 + (numero // 2) * 64
-        dibujar_tarjeta(imagen, casilla_x, casilla_y, ancho_casilla, 52, 12, relleno=COLOR_TARJETA_OSCURA, borde=mezclar_colores(COLOR_BORDE_TARJETA, COLOR_TARJETA, 0.4),
-                opacidad=1.0, brillo=0.0)
-        escribir_texto(imagen, etiqueta, (casilla_x + 12, casilla_y + 19), 0.32, GRIS, 1, espaciado=1)
-    cv2.line(imagen, (x + 20, y + 208), (x + ancho - 20, y + 208), mezclar_colores(COLOR_TARJETA, GRIS, 0.22), 1, SUAVIZADO_BORDES)
-    escribir_texto(imagen, "OBJETIVOS SEGUIDOS", (x + 20, y + 229), 0.36, GRIS, 1, espaciado=1)
-    escribir_texto(imagen, "EVENTOS REGISTRADOS", (x + 20, y + 248), 0.36, GRIS, 1, espaciado=1)
 
     x, y, ancho, alto = CUADRO_CAMARA
     dibujar_titulo_tarjeta(imagen, x, y, "CAMARA EN USO")
     dibujar_etiqueta(imagen, x + ancho - 20, y + 14, "ACTIVA", VERDE, ancla="der", punto=False)
-    dibujar_icono_camara(imagen, x + 22, y + 44, 46, 34, CIAN)
     nombre = recortar_texto(datos["nombre"].upper(), 0.62, 262)
-    escribir_texto(imagen, nombre, (x + 86, y + 62), 0.62, BLANCO, 1)
+    escribir_texto(imagen, nombre, (x + 22, y + 62), 0.62, BLANCO, 1)
     subtitulo = f"INDICE #{datos['indice']}   |   BACKEND {datos['backend'].upper()}"
     if not datos["nombre_detectado"]:
         subtitulo += "   |   NOMBRE N/D"
-    escribir_texto(imagen, subtitulo, (x + 86, y + 84), 0.34, GRIS, 1, espaciado=1)
-    dibujar_barra(imagen, x + 22, y + 98, ancho - 44, 8, mezclar_colores(COLOR_TARJETA, GRIS, 0.20))
+    escribir_texto(imagen, subtitulo, (x + 22, y + 84), 0.34, GRIS, 1, espaciado=1)
     fps_texto = str(datos["fps_fijo"]) if datos["fps_fijo"] else "N/D"
-    escribir_texto(imagen, fps_texto, (x + ancho - 22, y + 72), 1.2, VERDE, 2, ancla="der", sombra=True)
+    escribir_texto(imagen, fps_texto, (x + ancho - 22, y + 72), 1.2, VERDE, 2, ancla="der")
     escribir_texto(imagen, "FPS  /  Hz", (x + ancho - 22, y + 92), 0.36, GRIS, 1, espaciado=1, ancla="der")
-    dibujar_barra(imagen, x + 22, y + 98, ancho - 44, 8, VERDE)
     origen = "SEGUN CONTROLADOR" if datos["fps_nominal"] > 0 else "CALCULADO AL INICIO"
     escribir_texto(imagen, origen, (x + 22, y + 124), 0.34, GRIS, 1, espaciado=1)
     escribir_texto(imagen, f"MEDIDOS AL INICIO: {datos['fps_inicio']:.1f}", (x + ancho - 22, y + 124), 0.34, GRIS, 1,
           espaciado=1, ancla="der")
     cv2.line(imagen, (x + 22, y + 136), (x + ancho - 22, y + 136), mezclar_colores(COLOR_TARJETA, GRIS, 0.22), 1, SUAVIZADO_BORDES)
-    ancho_columna = (ancho - 44) // 2
-    for i, (etiqueta, valor) in enumerate(datos["propiedades"]):
-        dato_x = x + 22 + (i % 2) * ancho_columna
-        dato_y = y + 160 + (i // 2) * 34
+    ancho_columna = (ancho - 44) // 3
+    visibles = [p for p in datos["propiedades"] if p[0] in ("RESOLUCION", "RELACION", "MEGAPIXELES")]
+    for i, (etiqueta, valor) in enumerate(visibles):
+        dato_x = x + 22 + i * ancho_columna
+        dato_y = y + 158
         escribir_texto(imagen, etiqueta, (dato_x, dato_y), 0.32, GRIS_TENUE, 1, espaciado=1)
         sin_dato = valor == "N/D"
         escribir_texto(imagen, valor, (dato_x, dato_y + 17), 0.52, GRIS_TENUE if sin_dato else BLANCO, 1)
-    cv2.line(imagen, (x + 22 + ancho_columna - 12, y + 148), (x + 22 + ancho_columna - 12, y + alto - 18), mezclar_colores(COLOR_TARJETA, GRIS, 0.14), 1, SUAVIZADO_BORDES)
 
     x, y, ancho, alto = CUADRO_INTENSIDAD
     dibujar_titulo_tarjeta(imagen, x, y, "INTENSIDAD DE MOVIMIENTO  (px / cuadro)")
@@ -598,7 +568,6 @@ def construir_fondo_panel(datos):
     alto_tramo = inten_alto / 4.0
     for i, color_nivel in enumerate(COLORES_DE_NIVELES):
         borde_superior, borde_inferior = int(inten_y + inten_alto - (i + 1) * alto_tramo), int(inten_y + inten_alto - i * alto_tramo)
-        cv2.rectangle(imagen, (inten_x, borde_superior), (inten_x + inten_ancho, borde_inferior), mezclar_colores(COLOR_TARJETA, color_nivel, 0.13), -1)
         cv2.line(imagen, (inten_x, borde_superior), (inten_x + inten_ancho, borde_superior), mezclar_colores(COLOR_TARJETA, color_nivel, 0.38), 1, SUAVIZADO_BORDES)
     for i, etiqueta in enumerate((f"{MOVIMIENTO_MINIMO_PX:g}", f"{limite_fuerte_actual:.1f}", f"{limite_terremoto_actual:.1f}"), start=1):
         escribir_texto(imagen, etiqueta, (inten_x + inten_ancho - 6, int(inten_y + inten_alto - i * alto_tramo) - 5), 0.33, GRIS, 1, ancla="der")
@@ -616,7 +585,7 @@ def dibujar_tarjeta_eje(imagen, recuadro, valor, color, nombres, direcciones):
         direccion, etiqueta = direcciones[0], nombres[0]
     else:
         direccion, etiqueta = "cero", "CENTRO"
-    ancho_numero = escribir_texto(imagen, f"{valor:+.2f}", (x + 24, y + 78), 1.3, color, 2, sombra=True)
+    ancho_numero = escribir_texto(imagen, f"{valor:+.2f}", (x + 24, y + 78), 1.3, color, 2)
     escribir_texto(imagen, "px", (x + 24 + ancho_numero + 8, y + 78), 0.5, GRIS, 1)
     dibujar_flecha(imagen, x + ancho - 52, y + 56, 24, direccion, color)
     escribir_texto(imagen, etiqueta, (x + ancho - 52, y + 94), 0.34, GRIS, 1, espaciado=1, ancla="centro")
@@ -642,7 +611,7 @@ def dibujar_panel(
         dibujar_tarjeta(imagen, 450, MARGEN + 8, caja_ancho, caja_alto, caja_alto // 2, relleno=mezclar_colores(COLOR_TARJETA_OSCURA, ROJO, 0.55 + 0.35 * pulso),
                 borde=ROJO, opacidad=0.95, brillo=0.0)
         escribir_texto(imagen, "ALERTA: TERREMOTO", (450 + caja_ancho // 2, MARGEN + 8 + caja_alto // 2 + 7), 0.78, BLANCO, 2,
-              ancla="centro", sombra=True)
+              ancla="centro")
 
     x, y, ancho, alto = CUADRO_ESTADO
     nombre, _, subtitulo = estado.partition(" - ")
@@ -650,13 +619,12 @@ def dibujar_panel(
     if not subtitulo and nivel == 0:
         subtitulo = "SIN MOVIMIENTO DE OBJETOS"
     luz_x, luz_y = x + 44, y + 64
-    cv2.circle(imagen, (luz_x, luz_y), 11 + int(7 * pulso), oscurecer_color(color, 0.25 + 0.5 * (1 - pulso)), 1, SUAVIZADO_BORDES)
     cv2.circle(imagen, (luz_x, luz_y), 9, color, -1, SUAVIZADO_BORDES)
-    escribir_texto(imagen, nombre, (x + 74, y + 74), 1.1, BLANCO, 2, sombra=True)
+    escribir_texto(imagen, nombre, (x + 74, y + 74), 1.1, BLANCO, 2)
     if subtitulo:
         escribir_texto(imagen, subtitulo, (x + 75, y + 97), 0.38, mezclar_colores(BLANCO, color, 0.40), 1, espaciado=2)
     escribir_texto(imagen, "INTENSIDAD  (px / cuadro)", (x + ancho - 28, y + 50), 0.34, GRIS, 1, espaciado=1, ancla="der")
-    escribir_texto(imagen, f"{intensidad:.2f}", (x + ancho - 28, y + 88), 1.4, color, 2, ancla="der", sombra=True)
+    escribir_texto(imagen, f"{intensidad:.2f}", (x + ancho - 28, y + 88), 1.4, color, 2, ancla="der")
 
     for i, color_nivel in enumerate(COLORES_DE_NIVELES):
         if posicion_barra_nivel > i:
@@ -693,22 +661,6 @@ def dibujar_panel(
         cv2.circle(imagen, (ultimo_x, ultimo_y), 6, color, -1, SUAVIZADO_BORDES)
         cv2.circle(imagen, (ultimo_x, ultimo_y), 2, BLANCO, -1, SUAVIZADO_BORDES)
     escribir_texto(imagen, f"+-{rango:.0f} px", (tray_x + tray_ancho - 6, tray_y + tray_alto - 6), 0.32, GRIS_TENUE, 1, ancla="der")
-
-    x, y, ancho, alto = CUADRO_EVENTO
-    if grabando:
-        minutos, segundos = int(segundos_grabando) // 60, int(segundos_grabando) % 60
-        dibujar_etiqueta(imagen, x + 20, y + 40, f"GRABANDO  {minutos:02d}:{segundos:02d}", ROJO, pulso=pulso)
-    else:
-        dibujar_etiqueta(imagen, x + 20, y + 40, "SIN EVENTO", GRIS, punto=False)
-    escribir_texto(imagen, f"PICO {max(picos):.1f} px", (x + ancho - 20, y + 58), 0.40, BLANCO, 1, espaciado=1, ancla="der")
-    ancho_casilla = (ancho - 40 - 12) // 2
-    for numero, valor in enumerate(picos):
-        casilla_x = x + 20 + (numero % 2) * (ancho_casilla + 12)
-        casilla_y = y + 82 + (numero // 2) * 64
-        ancho_numero = escribir_texto(imagen, f"{valor:.1f}", (casilla_x + 12, casilla_y + 43), 0.66, color if valor > 0 else GRIS_TENUE, 1)
-        escribir_texto(imagen, "px", (casilla_x + 12 + ancho_numero + 6, casilla_y + 43), 0.36, GRIS, 1)
-    escribir_texto(imagen, f"{cantidad_objetivos}", (x + ancho - 20, y + 229), 0.46, ROJO if cantidad_objetivos == 0 else CIAN, 1, ancla="der")
-    escribir_texto(imagen, f"{total_sismos}", (x + ancho - 20, y + 248), 0.46, BLANCO, 1, ancla="der")
 
     caja_x, caja_y, caja_ancho, caja_alto = GRAFICO_INTENSIDAD
     valores = list(historial)
