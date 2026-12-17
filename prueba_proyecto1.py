@@ -76,9 +76,13 @@ FRACCION_ESQUINAS_MOVIENDOSE = 0.15  # Parte de los detalles del area que debe m
 SEGUNDOS_AVISO_AREA = 0.5     # Mantiene el aviso este tiempo para que no parpadee
 
 # Referencia "quieto": cada area guarda la imagen en reposo y se compara con la imagen actual
-MITAD_PARCHE_MAX_PX = 64             # Mitad del lado (px) del recuadro que sigue al punto manual
+LADO_PARCHE_INICIAL = 48             # Lado (px) de la ventana que sigue al punto manual (teclas + / - para cambiarlo)
+LADO_PARCHE_MIN, LADO_PARCHE_MAX, PASO_LADO_PARCHE = 16, 128, 8
+RADIO_BUSQUEDA_PX = 24               # Cuanto puede moverse el objeto entre dos cuadros y seguir siendo seguido (px)
+MARGEN_SEGUIMIENTO_PX = 48           # Cuanto puede salirse la ventana del area dibujada (px): si la camara se sacude, la escena se mueve
+PUNTAJE_MINIMO_SEGUIMIENTO = 0.35    # Parecido minimo (0-1) con la imagen quieta (con la camara sacudida la imagen sale borrosa)
+PUNTAJE_MINIMO_RECUPERAR = 0.70      # Parecido minimo para recuperar el objeto buscando en toda el area
 LADO_MINIMO_AREA_PX = 32             # Lado minimo (px) de un area dibujada con el mouse
-RESPUESTA_MINIMA_CORRELACION = 0.10  # Confianza minima (0-1) de la comparacion contra la imagen quieta
 DESVIACION_MINIMA_DETALLE = 4.0      # Detalle minimo del recuadro (si es liso no hay nada que medir)
 # Precision: tras tomar la imagen quieta se mide el ruido de la camara en reposo y se descarta
 SEGUNDOS_CALIBRACION = 1.0           # Tiempo (s) quieto tras colocar el punto para medir el ruido de la camara
@@ -88,6 +92,24 @@ AMPLITUD_MINIMA_PX = 0.5             # Aunque la camara sea muy estable, no se c
 AMPLITUD_MAXIMA_UMBRAL_PX = 2.0      # Tope del umbral (si el ruido lo supera, se avisa y se pide repetir con C)
 FRACCION_BANDA_ESTABLE = 0.6         # El punto dibujado no se mueve mientras la medicion quede dentro de esta banda (fraccion del umbral)
 BANDA_MINIMA_PX = 0.5                # Banda minima (px) del punto dibujado
+
+lado_parche = LADO_PARCHE_INICIAL
+
+# Tapado: si algo cubre el punto o la zona (persona, objeto caido) no se cuenta sismo
+CAMBIO_MINIMO_TAPADO = 30            # Diferencia de brillo (0-255) contra la imagen quieta para decir que esa parte cambio
+FRACCION_VENTANA_TAPADA = 0.25       # Si cambio mas de esta fraccion de la ventana del punto, esta tapado
+FRACCION_ZONA_TAPADA = 0.20          # Si cambio mas de esta fraccion de la zona (ya alineada con la camara), esta tapada
+SEGUNDOS_PERDIDA_TAPADA = 0.5        # Si el punto no se encuentra durante este tiempo, se considera tapado
+SEGUNDOS_AVISO_PULSA_C = 5.0         # Tapada tanto tiempo: se avisa que se puede renovar la referencia con C
+
+# ArUco: filtros contra falsas detecciones (un patron cualquiera de la pared o un reflejo puede parecer un codigo)
+CODIGOS_PERMITIDOS = {"4x4": {5}, "5x5": {0, 1, 3, 6}}  # IDs que se usan de verdad; vacio {} = aceptar cualquiera
+CUADROS_PARA_CONFIRMAR_CODIGO = 4    # Un codigo debe verse en este numero de cuadros...
+SEGUNDOS_PARA_CONFIRMAR_CODIGO = 0.6 # ...dentro de este tiempo para empezar a contar
+SEGUNDOS_OLVIDAR_CANDIDATO = 0.5     # Un posible codigo que deja de verse se descarta (no se dibuja ni se mide)
+SEGUNDOS_CODIGO_ACTIVO = 0.6         # Un codigo confirmado sigue "visible" aunque falle la deteccion en algunos cuadros; solo es PERDIDO pasado este tiempo
+LADO_MINIMO_CODIGO_PX = 14           # Codigos mas pequenos que esto (px por lado) se ignoran
+RELACION_MAXIMA_LADOS_CODIGO = 2.0   # Un codigo real es casi cuadrado: lado mayor / lado menor no pasa de esto
 
 # Alguien que pasa por un area no cuenta
 ANCHO_ORILLA_PX = 5               # Franja del borde del area que se vigila
@@ -581,7 +603,7 @@ def construir_fondo_panel(datos):
     for i, etiqueta in enumerate((f"{MOVIMIENTO_MINIMO_PX:g}", f"{limite_fuerte_actual:.1f}", f"{limite_terremoto_actual:.1f}"), start=1):
         escribir_texto(imagen, etiqueta, (inten_x + inten_ancho - 6, int(inten_y + inten_alto - i * alto_tramo) - 5), 0.33, GRIS, 1, ancla="der")
 
-    escribir_texto(imagen, "CAMARA:  M MODO  |  ARRASTRAR = AREA   CLIC = PUNTO   CLIC DER = QUITAR  |  C NUEVA REFERENCIA   Z BORRAR   R RESET   Q SALIR",
+    escribir_texto(imagen, "CAMARA:  M MODO  |  ARRASTRAR = AREA   CLIC = PUNTO   CLIC DER = QUITAR  |  C NUEVA REFERENCIA   +/- VENTANA   Z BORRAR   R RESET   Q SALIR",
           (MARGEN, ALTO_PANEL - 16), 0.36, GRIS_TENUE, 1, espaciado=1)
     return imagen
 
@@ -1168,21 +1190,73 @@ def amplitud_reciente(area, momento, desplazamiento_x, desplazamiento_y):
     return float(math.hypot(np.ptp(valores[:, 1]), np.ptp(valores[:, 2])))
 
 
+def buscar_en_ventana(gris, referencia, posicion, limites, radio):
+    """Busca el recuadro de referencia cerca de 'posicion' (su esquina sup. izq.). Devuelve (x, y, parecido 0-1) o None."""
+    lado = referencia.shape[0]
+    minimo_x, minimo_y, maximo_x, maximo_y = limites
+    x0, x1 = max(minimo_x, posicion[0] - radio), min(maximo_x, posicion[0] + radio)
+    y0, y1 = max(minimo_y, posicion[1] - radio), min(maximo_y, posicion[1] + radio)
+    if x1 < x0 or y1 < y0:
+        return None
+    region = cv2.GaussianBlur(gris[y0:y1 + lado, x0:x1 + lado], (3, 3), 0).astype(np.float32)
+    resultado = cv2.matchTemplate(region, referencia, cv2.TM_CCOEFF_NORMED)
+    _, mejor, _, lugar = cv2.minMaxLoc(resultado)
+    if not math.isfinite(mejor):
+        return None
+    return x0 + lugar[0], y0 + lugar[1], float(mejor)
+
+
+def fraccion_cambiada(referencia, actual):
+    """Fraccion (0-1) de la imagen que cambio de verdad respecto a la de reposo.
+    Compensa brillo y contraste (exposicion automatica) para que un cambio de luz no cuente como algo tapando."""
+    ganancia = min(1.6, max(0.6, float(referencia.std()) / max(float(actual.std()), 1.0)))
+    actual = (actual - float(actual.mean())) * ganancia + float(referencia.mean())
+    return float(np.mean(np.abs(referencia - actual) > CAMBIO_MINIMO_TAPADO))
+
+
+def tapa_algo_la_zona(area, gris_actual, desplazamiento_x, desplazamiento_y):
+    """Compara toda la zona con su imagen de reposo, ya corrida lo que se movio la camara.
+    Si el sismo solo mueve la imagen, coincide; si algo pasa por delante o cae encima, no coincide."""
+    x1, y1, x2, y2 = area["rectangulo"]
+    alto_imagen, ancho_imagen = gris_actual.shape
+    corrimiento_x, corrimiento_y = int(round(desplazamiento_x)), int(round(desplazamiento_y))
+    desde_x, hasta_x = max(x1, -corrimiento_x), min(x2, ancho_imagen - corrimiento_x)
+    desde_y, hasta_y = max(y1, -corrimiento_y), min(y2, alto_imagen - corrimiento_y)
+    if hasta_x - desde_x < 16 or hasta_y - desde_y < 16:
+        return False
+    referencia = area["zona_referencia"][desde_y - y1:hasta_y - y1, desde_x - x1:hasta_x - x1]
+    actual = cv2.GaussianBlur(gris_actual[desde_y + corrimiento_y:hasta_y + corrimiento_y, desde_x + corrimiento_x:hasta_x + corrimiento_x], (7, 7), 0).astype(np.float32)
+    return fraccion_cambiada(referencia, actual) > FRACCION_ZONA_TAPADA
+
+
+def marcar_tapada(area, momento):
+    """Anota que el punto o la zona estan tapados: no se mide ni se cuenta sismo mientras dure (y 1 s despues)."""
+    area["momento_ocupada"] = momento
+    area["desplazamiento_anterior"] = None
+    if area.get("tapada_desde") is None:
+        area["tapada_desde"] = momento
+
+
 def tomar_referencia_area(area, gris, momento):
-    """Guarda la imagen QUIETA del area y el recuadro que rodea al punto manual (el que se vigila)."""
+    """Guarda la imagen QUIETA del recuadro que rodea al punto manual (lo que se va a seguir)."""
     x1, y1, x2, y2 = area["rectangulo"]
     punto_x, punto_y = area["punto"]                       # lo coloca la persona con un clic
     punto_x, punto_y = max(x1, min(x2, int(punto_x))), max(y1, min(y2, int(punto_y)))
     area["punto"] = (punto_x, punto_y)
-    lado = min(2 * MITAD_PARCHE_MAX_PX, x2 - x1, y2 - y1)
+    lado = min(lado_parche, x2 - x1, y2 - y1)
     lado -= lado % 2
     parche_x = max(x1, min(punto_x - lado // 2, x2 - lado))      # el recuadro siempre queda dentro del area
     parche_y = max(y1, min(punto_y - lado // 2, y2 - lado))
-    area["parche"] = (parche_x, parche_y, lado)
+    area["parche"] = (parche_x, parche_y, lado)                  # donde estaba QUIETO
+    area["posicion"] = (parche_x, parche_y)                      # donde esta ahora (la ventana sigue al objeto)
     imagen = gris[parche_y:parche_y + lado, parche_x:parche_x + lado]
     area["referencia"] = normalizar_parche(imagen)
+    area["parche_referencia"] = cv2.GaussianBlur(imagen, (7, 7), 0).astype(np.float32)
+    area["zona_referencia"] = cv2.GaussianBlur(gris[y1:y2, x1:x2], (7, 7), 0).astype(np.float32)
+    area["momento_ocupada"] = 0.0
+    area["tapada_desde"] = None
+    area["perdida_desde"] = None
     area["ventana"] = cv2.createHanningWindow((lado, lado), cv2.CV_32F)
-    area["gris_referencia"] = gris.copy()
     area["sin_detalle"] = float(cv2.meanStdDev(imagen)[1][0][0]) < DESVIACION_MINIMA_DETALLE
     area["desplazamiento"] = (0.0, 0.0)
     area["mostrado"] = (0.0, 0.0)                          # donde se DIBUJA el punto (estable, sigue al objeto sin temblar)
@@ -1191,29 +1265,64 @@ def tomar_referencia_area(area, gris, momento):
     area["momento_referencia"] = momento
     area["ventana_amplitud"] = deque()
     area["ruido_medido"] = 0.0
+    area["ruido_alto"] = False
     area["umbral_amplitud"] = None                         # se fija al terminar la calibracion
 
 
 def medir_movimiento_area_contra_referencia(area, gris_actual, cajas_personas, momento):
-    """Compara el recuadro del punto manual AHORA contra su imagen QUIETA.
-    Devuelve cuanto se movio desde el cuadro anterior (dx, dy en px). None si no se puede medir."""
+    """Busca el objeto del punto manual en la imagen ACTUAL comparandolo con su imagen QUIETA.
+    La ventana sigue al objeto. Devuelve cuanto se movio desde el cuadro anterior (dx, dy en px). None si no se puede medir."""
     if "referencia" not in area:                          # aun no se coloca el punto manual
         return None
     if area["sin_detalle"]:
         return None
-    parche_x, parche_y, lado = area["parche"]
-    for (persona_x1, persona_y1, persona_x2, persona_y2) in cajas_personas:      # una persona tapa el recuadro
-        ancho_comun = min(parche_x + lado, persona_x2) - max(parche_x, persona_x1)
-        alto_comun = min(parche_y + lado, persona_y2) - max(parche_y, persona_y1)
+    lado = area["parche"][2]
+    posicion_x, posicion_y = area["posicion"]
+    for (persona_x1, persona_y1, persona_x2, persona_y2) in cajas_personas:      # una persona tapa la ventana
+        ancho_comun = min(posicion_x + lado, persona_x2) - max(posicion_x, persona_x1)
+        alto_comun = min(posicion_y + lado, persona_y2) - max(posicion_y, persona_y1)
         if ancho_comun > 0 and alto_comun > 0 and ancho_comun * alto_comun > 0.2 * lado * lado:
-            area["desplazamiento_anterior"] = None
+            marcar_tapada(area, momento)
             return None
-    actual = normalizar_parche(gris_actual[parche_y:parche_y + lado, parche_x:parche_x + lado])
-    (desplazamiento_x, desplazamiento_y), respuesta = cv2.phaseCorrelate(area["referencia"].copy(), actual, area["ventana"])   # .copy(): OpenCV multiplica la entrada por la ventana
-    area["correlacion"] = float(respuesta)
-    if respuesta < RESPUESTA_MINIMA_CORRELACION or abs(desplazamiento_x) > lado / 4 or abs(desplazamiento_y) > lado / 4:
+    alto_imagen, ancho_imagen = gris_actual.shape
+    x1, y1, x2, y2 = area["rectangulo"]
+    limites = (max(0, x1 - MARGEN_SEGUIMIENTO_PX), max(0, y1 - MARGEN_SEGUIMIENTO_PX),
+               min(ancho_imagen - lado, x2 + MARGEN_SEGUIMIENTO_PX - lado), min(alto_imagen - lado, y2 + MARGEN_SEGUIMIENTO_PX - lado))
+    hallado = buscar_en_ventana(gris_actual, area["referencia"], (posicion_x, posicion_y), limites, RADIO_BUSQUEDA_PX)
+    if hallado is None or hallado[2] < PUNTAJE_MINIMO_SEGUIMIENTO:
+        hallado = buscar_en_ventana(gris_actual, area["referencia"], (posicion_x, posicion_y), limites, 10 ** 6)   # perdido: buscarlo en toda el area
+        if hallado is not None and hallado[2] < PUNTAJE_MINIMO_RECUPERAR:
+            hallado = None
+    if hallado is None:                                   # no se encuentra: tapado (o imagen muy borrosa). Si dura, no se cuenta
         area["desplazamiento_anterior"] = None
+        if area.get("perdida_desde") is None:
+            area["perdida_desde"] = momento
+        elif momento - area["perdida_desde"] > SEGUNDOS_PERDIDA_TAPADA:
+            marcar_tapada(area, momento)
         return None
+    area["perdida_desde"] = None
+    nuevo_x, nuevo_y, puntaje = hallado
+    # comprobar que lo que se ve en el punto y en la zona sigue siendo lo mismo que en reposo (la camara solo lo corrio)
+    parche_actual = cv2.GaussianBlur(gris_actual[nuevo_y:nuevo_y + lado, nuevo_x:nuevo_x + lado], (7, 7), 0).astype(np.float32)
+    if (fraccion_cambiada(area["parche_referencia"], parche_actual) > FRACCION_VENTANA_TAPADA
+            or tapa_algo_la_zona(area, gris_actual, nuevo_x - area["parche"][0], nuevo_y - area["parche"][1])):
+        marcar_tapada(area, momento)
+        return None
+    area["tapada_desde"] = None
+    area["correlacion"] = puntaje
+    area["posicion"] = (nuevo_x, nuevo_y)
+    # afinado: la busqueda da pixeles enteros; aqui se mide la fraccion de pixel que falta
+    actual = normalizar_parche(gris_actual[nuevo_y:nuevo_y + lado, nuevo_x:nuevo_x + lado])
+    try:                                                   # ECC: alineacion de sub-pixel, insensible a cambios de brillo/contraste
+        _, ajuste = cv2.findTransformECC(area["referencia"], actual, np.eye(2, 3, dtype=np.float32), cv2.MOTION_TRANSLATION,
+                                         (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 1e-4), None, 3)
+        residuo_x, residuo_y = float(ajuste[0, 2]), float(ajuste[1, 2])
+    except cv2.error:                                      # si no converge, correlacion de fase como respaldo
+        (residuo_x, residuo_y), _ = cv2.phaseCorrelate(area["referencia"].copy(), actual, area["ventana"])   # .copy(): OpenCV multiplica la entrada por la ventana
+    if abs(residuo_x) > 1.5 or abs(residuo_y) > 1.5:
+        residuo_x = residuo_y = 0.0
+    desplazamiento_x = nuevo_x - area["parche"][0] + residuo_x
+    desplazamiento_y = nuevo_y - area["parche"][1] + residuo_y
     anterior = area.get("desplazamiento_anterior")
     area["desplazamiento"] = (float(desplazamiento_x), float(desplazamiento_y))
     area["desplazamiento_anterior"] = area["desplazamiento"]
@@ -1284,37 +1393,16 @@ def detectar_fps_camara(camara, cuadros=60):
     return fijo, medido, fps_controlador
 
 
-def buscar_manchas_en_movimiento(gris_anterior, gris_actual, rectangulo):
-    """Cajas (x, y, w, h) de lo que se movio dentro del area de interes."""
-    x1, y1, x2, y2 = rectangulo
-    antes = cv2.GaussianBlur(gris_anterior[y1:y2, x1:x2], (7, 7), 0)
-    despues = cv2.GaussianBlur(gris_actual[y1:y2, x1:x2], (7, 7), 0)
-    _, mascara = cv2.threshold(cv2.absdiff(antes, despues), CAMBIO_MINIMO_DE_BRILLO, 255, cv2.THRESH_BINARY)
-    mascara = cv2.dilate(mascara, None, iterations=2)
-    contornos = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
-    manchas = [cv2.boundingRect(contorno) for contorno in contornos if cv2.contourArea(contorno) >= TAMANO_MINIMO_MANCHA_PX]
-    return [(x1 + x, y1 + y, ancho, alto) for x, y, ancho, alto in manchas]
-
-
-def cruza_la_orilla(gris_anterior, gris_actual, rectangulo):
-    """True si algo en movimiento atraviesa el borde del area (persona, mano o brazo que entra o sale).
-    Un objeto que vibra dentro del area no llega al borde."""
-    x1, y1, x2, y2 = rectangulo
-    antes = cv2.GaussianBlur(gris_anterior[y1:y2, x1:x2], (7, 7), 0)
-    despues = cv2.GaussianBlur(gris_actual[y1:y2, x1:x2], (7, 7), 0)
-    cambio = cv2.absdiff(antes, despues) > CAMBIO_MINIMO_DE_BRILLO
-    o = ANCHO_ORILLA_PX
-    lados = (cambio[:o].any(axis=0), cambio[-o:].any(axis=0), cambio[:, :o].any(axis=1), cambio[:, -o:].any(axis=1))
-    return sum(int(np.count_nonzero(lado)) for lado in lados) >= PIXELES_ORILLA_PARA_IGNORAR
-
-
 def crear_detectores_de_codigos():
     """Un detector por familia: 4x4 (ID 5) y 5x5 (ID 0, 1, 3, 6)."""
     detectores = []
     for etiqueta, familia in (("4x4", cv2.aruco.DICT_4X4_50), ("5x5", cv2.aruco.DICT_5X5_50)):
         diccionario = cv2.aruco.getPredefinedDictionary(familia)
         if hasattr(cv2.aruco, "ArucoDetector"):      # OpenCV 4.7 o superior
-            detectar = cv2.aruco.ArucoDetector(diccionario, cv2.aruco.DetectorParameters()).detectMarkers
+            parametros = cv2.aruco.DetectorParameters()
+            parametros.adaptiveThreshWinSizeMax = 53      # mas tolerante con poca luz, ruido o poco contraste (por defecto 23)
+            parametros.adaptiveThreshWinSizeStep = 4      # (por defecto 10)
+            detectar = cv2.aruco.ArucoDetector(diccionario, parametros).detectMarkers
         else:                                        # OpenCV antiguo
             def detectar(imagen_a_revisar, diccionario_usado=diccionario):
                 return cv2.aruco.detectMarkers(imagen_a_revisar, diccionario_usado)
@@ -1322,27 +1410,51 @@ def crear_detectores_de_codigos():
     return detectores
 
 
+def codigo_valido(puntos, familia, numero_id):
+    """Descarta lo que no puede ser uno de tus codigos: ID que no usas, muy pequeno o con forma muy deformada."""
+    if CODIGOS_PERMITIDOS and int(numero_id) not in CODIGOS_PERMITIDOS.get(familia, set()):
+        return False
+    lados = [float(np.linalg.norm(puntos[i] - puntos[(i + 1) % 4])) for i in range(4)]
+    return min(lados) >= LADO_MINIMO_CODIGO_PX and max(lados) / max(min(lados), 1e-6) <= RELACION_MAXIMA_LADOS_CODIGO
+
+
 def seguir_codigos(imagen_gris, imagen_camara, detectores, codigos_vistos, momento_actual):
-    """Reconoce los codigos, y dibuja su contorno, centro, ID y el recorrido que han hecho."""
+    """Reconoce los codigos, y dibuja su contorno, centro, ID y el recorrido que han hecho.
+    Un codigo solo cuenta cuando se ha visto varios cuadros seguidos ("confirmado"): una deteccion suelta es un falso positivo."""
     for familia, detectar in detectores:
         esquinas, numeros_id, _ = detectar(imagen_gris)
         if numeros_id is None:
             continue
         for contorno, numero_id in zip(esquinas, numeros_id.ravel()):
             puntos = contorno.reshape(4, 2)
+            if not codigo_valido(puntos, familia, numero_id):
+                continue
             clave = (familia, int(numero_id))
             centro = puntos.mean(axis=0)
-            codigo = codigos_vistos.setdefault(clave, {"recorrido": deque(maxlen=40)})
-            codigo["recorrido"].append(tuple(int(valor) for valor in puntos.mean(axis=0)))
+            codigo = codigos_vistos.setdefault(clave, {"recorrido": deque(maxlen=40), "avistamientos": deque(), "confirmado": False})
+            if not codigo["confirmado"] and codigo["recorrido"]:
+                lado_codigo = float(np.linalg.norm(puntos[0] - puntos[1]))
+                if np.linalg.norm(centro - np.array(codigo["recorrido"][-1])) > 3 * lado_codigo:     # salto: es otra cosa
+                    codigo["avistamientos"].clear()
+                    codigo["recorrido"].clear()
+            codigo["avistamientos"].append(momento_actual)
+            while codigo["avistamientos"][0] < momento_actual - SEGUNDOS_PARA_CONFIRMAR_CODIGO:
+                codigo["avistamientos"].popleft()
+            if len(codigo["avistamientos"]) >= CUADROS_PARA_CONFIRMAR_CODIGO:
+                codigo["confirmado"] = True
+            codigo["recorrido"].append(tuple(int(valor) for valor in centro))
             codigo["esquinas"] = puntos.astype(np.int32)
             codigo["ultima_vez"] = momento_actual
 
     for clave in list(codigos_vistos):
         codigo = codigos_vistos[clave]
-        if momento_actual - codigo["ultima_vez"] > SEGUNDOS_PARA_OLVIDAR_CODIGO:
+        olvidar_despues = SEGUNDOS_PARA_OLVIDAR_CODIGO if codigo["confirmado"] else SEGUNDOS_OLVIDAR_CANDIDATO
+        if momento_actual - codigo["ultima_vez"] > olvidar_despues:
             del codigos_vistos[clave]
             continue
-        visible = codigo["ultima_vez"] == momento_actual
+        if not codigo["confirmado"]:
+            continue                                  # todavia podria ser un falso positivo: no se dibuja ni se mide
+        visible = momento_actual - codigo["ultima_vez"] <= SEGUNDOS_CODIGO_ACTIVO     # un cuadro sin detectar no es "perdido"
         color_codigo = VERDE if visible else GRIS
         centro_x, centro_y = codigo["recorrido"][-1]
         cv2.polylines(imagen_camara, [codigo["esquinas"]], True, color_codigo, 2, SUAVIZADO_BORDES)
@@ -1571,16 +1683,14 @@ while camara.isOpened():
 
     if modo == "CODIGO":
         seguir_codigos(gris_actual, imagen_camara, DETECTORES_DE_CODIGOS, codigos_vistos, momento_actual)
-        # se toleran unas decimas sin detectarlo (al sacudirlo la imagen sale borrosa)
-        codigos_activos = [codigo for codigo in codigos_vistos.values() if momento_actual - codigo["ultima_vez"] < 0.4]
+        # se toleran unas decimas sin detectarlo (ruido, poca luz o imagen borrosa al sacudir)
+        codigos_activos = [codigo for codigo in codigos_vistos.values() if codigo["confirmado"] and momento_actual - codigo["ultima_vez"] < SEGUNDOS_CODIGO_ACTIVO]
         objetivos = [{"rectangulo": rectangulo_del_codigo(codigo["esquinas"], ANCHO_CAMARA, ALTO_CAMARA)}
                      for codigo in codigos_activos]
         personas = []    # un codigo reconocido es un objeto: no se descarta por personas
     else:
-        for area in areas:
-            if cruza_la_orilla(gris_anterior, gris_actual, area["rectangulo"]):
-                area["momento_ocupada"] = momento_actual
-                area["desplazamiento_anterior"] = None       # al quedar libre no se cuenta un salto falso
+        # (si la camara se mueve por un sismo cambia todo el borde de la imagen: no se usa ese filtro; una persona
+        #  delante del punto se descarta porque tapa la ventana que se sigue)
         objetivos, personas = areas, personas_detectadas
 
     # las areas por donde esta pasando alguien no se miden
@@ -1602,7 +1712,9 @@ while camara.isOpened():
             nombre_area, rectangulo = f"AREA {numero}", area["rectangulo"]
             if momento_actual - area.get("momento_ocupada", 0.0) < SEGUNDOS_IGNORAR_AREA:
                 cv2.rectangle(imagen_camara, rectangulo[:2], rectangulo[2:], GRIS, 2)
-                escribir_texto(imagen_camara, f"{nombre_area}: PASA ALGUIEN (no cuenta)",
+                tapada_desde = area.get("tapada_desde")
+                aviso_c = " - pulsa C si algo se quedo encima" if tapada_desde is not None and momento_actual - tapada_desde > SEGUNDOS_AVISO_PULSA_C else ""
+                escribir_texto(imagen_camara, f"{nombre_area}: TAPADA (no cuenta){aviso_c}",
                                (rectangulo[0] + 4, max(14, rectangulo[1] - 8)), 0.5, GRIS, 1, sombra=True)
                 continue
             if "referencia" not in area:
@@ -1612,16 +1724,12 @@ while camara.isOpened():
                 continue
             hay_movimiento = (momento_actual - area["ultimo_movimiento"]) < SEGUNDOS_AVISO_AREA
             color_area = ROJO if hay_movimiento else VERDE
-            if hay_movimiento:       # lo que cambio respecto a la imagen QUIETA (no respecto al cuadro anterior)
-                for (mancha_x, mancha_y, mancha_ancho, mancha_alto) in buscar_manchas_en_movimiento(area["gris_referencia"], gris_actual, rectangulo):
-                    cv2.rectangle(imagen_camara, (mancha_x, mancha_y), (mancha_x + mancha_ancho, mancha_y + mancha_alto), AMARILLO, 1)
             parche_x, parche_y, lado = area["parche"]
-            cv2.rectangle(imagen_camara, (parche_x, parche_y), (parche_x + lado, parche_y + lado), CIAN, 1)
-            punto_x, punto_y = area["punto"]
             desplazamiento_x, desplazamiento_y = area["mostrado"]
+            ventana_x, ventana_y = int(round(parche_x + desplazamiento_x)), int(round(parche_y + desplazamiento_y))
+            cv2.rectangle(imagen_camara, (ventana_x, ventana_y), (ventana_x + lado, ventana_y + lado), CIAN, 1)   # lo que se sigue
+            punto_x, punto_y = area["punto"]
             actual_x, actual_y = punto_x + desplazamiento_x, punto_y + desplazamiento_y
-            if hay_movimiento:       # rastro desde donde estaba quieto
-                cv2.line(imagen_camara, (punto_x, punto_y), (int(round(actual_x)), int(round(actual_y))), BLANCO, 1, SUAVIZADO_BORDES)
             cv2.circle(imagen_camara, (int(round(actual_x * 16)), int(round(actual_y * 16))), 2 * 16, BLANCO, -1, SUAVIZADO_BORDES, 4)                       # el punto: pequeño y blanco
             cv2.rectangle(imagen_camara, rectangulo[:2], rectangulo[2:], color_area, 2)
             if area["sin_detalle"]:
@@ -1629,18 +1737,13 @@ while camara.isOpened():
             elif area["umbral_amplitud"] is None:
                 texto_area, color_texto = f"{nombre_area}: CALIBRANDO RUIDO - no muevas nada", AMARILLO
             else:
-                texto_area = f"{nombre_area}: " + ("MOVIMIENTO" if hay_movimiento else "QUIETA") + \
-                    f"  dx {desplazamiento_x:+.1f}  dy {-desplazamiento_y:+.1f} px  umbral {area['umbral_amplitud']:.1f}"
+                texto_area = f"{nombre_area}: " + ("EN MOVIMIENTO" if hay_movimiento else "QUIETA")
                 color_texto = color_area
-                if area.get("ruido_alto"):
-                    texto_area += "  RUIDO ALTO"
             escribir_texto(imagen_camara, texto_area, (rectangulo[0] + 4, max(14, rectangulo[1] - 8)), 0.5, color_texto, 1, sombra=True)
-        if not areas:
-            escribir_texto(imagen_camara, "1) ARRASTRA PARA DIBUJAR EL AREA   2) CLIC DENTRO = PUNTO (con todo quieto)", (10, 24), 0.55, AMARILLO, 1, sombra=True)
     if inicio_arrastre:
         cv2.rectangle(imagen_camara, inicio_arrastre, fin_arrastre, BLANCO, 1)
 
-    nombre_modo = {"AREAS": "AREA DE INTERES + PUNTO", "CODIGO": "MOVIMIENTO DEL ARUCO"}[modo]
+    nombre_modo = {"AREAS": "AREA DE INTERES", "CODIGO": "DETECTOR DE ARUCO"}[modo]
     escribir_texto(imagen_camara, f"MODO: {nombre_modo}  (M = cambiar)", (10, ALTO_CAMARA - 12), 0.5, BLANCO, 1, sombra=True)
 
     # ---------- PASO 4: decidir si es sismo y de que nivel ----------
@@ -1807,6 +1910,11 @@ while camara.isOpened():
         cuadros_seguidos_con_sismo = 0
     if tecla == ord("z"):
         areas.clear()
+    if tecla in (ord("+"), ord("="), ord("-"), ord("_")):          # tamano de la ventana que sigue al punto
+        lado_parche = max(LADO_PARCHE_MIN, min(LADO_PARCHE_MAX, lado_parche + (PASO_LADO_PARCHE if tecla in (ord("+"), ord("=")) else -PASO_LADO_PARCHE)))
+        for area in areas:
+            if "referencia" in area:
+                tomar_referencia_area(area, gris_actual, momento_actual)
     if tecla in (ord("c"), ord("C")):                 # nueva imagen quieta de todas las areas
         for area in areas:
             if "referencia" in area:
